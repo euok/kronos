@@ -1,0 +1,384 @@
+"""Deterministic risk checks and signed, short-lived trade approvals."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import numpy as np
+
+from services.agents.trigger_agent import TradeProposal
+
+
+def _utc_datetime(value: datetime | str) -> datetime:
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        raise TypeError("Timestamp must be a datetime or ISO-8601 string")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class EventBlackout:
+    starts_at: datetime | str
+    ends_at: datetime | str
+
+    def contains(self, timestamp: datetime) -> bool:
+        start = _utc_datetime(self.starts_at)
+        end = _utc_datetime(self.ends_at)
+        if end < start:
+            raise ValueError("Event blackout end must not precede its start")
+        return start <= timestamp <= end
+
+
+@dataclass(frozen=True)
+class RiskContext:
+    equity: float
+    daily_pnl: float
+    peak_equity: float
+    open_positions: int
+    orders_last_minute: int
+    reference_price: float
+    now: datetime | str
+    event_blackouts: tuple[EventBlackout, ...] = ()
+    portfolio_returns: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class RiskLimits:
+    min_risk_pct: float = 0.0025
+    max_risk_pct: float = 0.005
+    daily_loss_limit_pct: float = 0.02
+    max_drawdown_pct: float = 0.20
+    max_open_positions: int = 5
+    max_orders_per_minute: int = 10
+    price_collar_pct: float = 0.02
+    max_var_pct_equity: float = 0.03
+    max_es_pct_equity: float = 0.05
+    var_confidence: float = 0.95
+    drawdown_tiers: tuple[tuple[float, float], ...] = (
+        (0.05, 0.75),
+        (0.10, 0.50),
+        (0.15, 0.25),
+    )
+
+    def __post_init__(self) -> None:
+        bounded = {
+            "min_risk_pct": (self.min_risk_pct, 0, 1),
+            "max_risk_pct": (self.max_risk_pct, 0, 1),
+            "daily_loss_limit_pct": (self.daily_loss_limit_pct, 0, 1),
+            "max_drawdown_pct": (self.max_drawdown_pct, 0, 1),
+            "price_collar_pct": (self.price_collar_pct, 0, 1),
+            "max_var_pct_equity": (self.max_var_pct_equity, 0, 1),
+            "max_es_pct_equity": (self.max_es_pct_equity, 0, 1),
+            "var_confidence": (self.var_confidence, 0, 1),
+        }
+        for name, (value, lower, upper) in bounded.items():
+            if not math.isfinite(value) or not lower < value < upper:
+                raise ValueError(f"{name} must be finite and between {lower} and {upper}")
+        if self.min_risk_pct > self.max_risk_pct:
+            raise ValueError("min_risk_pct cannot exceed max_risk_pct")
+        if (
+            isinstance(self.max_open_positions, bool)
+            or isinstance(self.max_orders_per_minute, bool)
+            or not isinstance(self.max_open_positions, int)
+            or not isinstance(self.max_orders_per_minute, int)
+            or self.max_open_positions < 1
+            or self.max_orders_per_minute < 1
+        ):
+            raise ValueError("Position and order limits must be positive")
+        prior_threshold = 0.0
+        for threshold, multiplier in self.drawdown_tiers:
+            if (
+                not math.isfinite(threshold)
+                or not math.isfinite(multiplier)
+                or not 0 < threshold < self.max_drawdown_pct
+                or not 0 < multiplier <= 1
+                or threshold <= prior_threshold
+            ):
+                raise ValueError("Drawdown tiers must be increasing valid thresholds")
+            prior_threshold = threshold
+
+
+@dataclass(frozen=True)
+class RiskApproval:
+    decision_id: str
+    symbol: str
+    side: str
+    units: float
+    entry_price: float
+    stop: float
+    target: float
+    expires_at: datetime
+    max_slippage: float
+    signature: str
+
+    def signed_fields(self) -> dict[str, Any]:
+        fields = asdict(self)
+        fields.pop("signature")
+        fields["expires_at"] = _utc_datetime(self.expires_at).isoformat()
+        return fields
+
+
+@dataclass(frozen=True)
+class RiskDecision:
+    approved: bool
+    approval: RiskApproval | None
+    rejection_reasons: tuple[str, ...]
+    units: float
+    risk_amount: float
+    portfolio_var: float | None
+    portfolio_es: float | None
+
+
+class RiskGate:
+    """Apply deterministic limits and issue HMAC-authenticated approvals."""
+
+    def __init__(
+        self,
+        secret_key: bytes,
+        *,
+        limits: RiskLimits | None = None,
+        approval_ttl: timedelta = timedelta(seconds=30),
+    ) -> None:
+        if not isinstance(secret_key, bytes) or len(secret_key) < 32:
+            raise ValueError("secret_key must contain at least 32 bytes")
+        if approval_ttl <= timedelta(0):
+            raise ValueError("approval_ttl must be positive")
+        self._secret_key = bytes(secret_key)
+        self.limits = limits or RiskLimits()
+        self.approval_ttl = approval_ttl
+
+    def evaluate(
+        self,
+        proposal: TradeProposal,
+        context: RiskContext,
+        *,
+        decision_id: str,
+        symbol: str,
+        risk_pct: float = 0.0025,
+        contract_value: float = 1.0,
+        max_slippage: float,
+    ) -> RiskDecision:
+        """Return a veto or a signed approval; no proposal mutation is permitted."""
+        if not isinstance(proposal, TradeProposal):
+            raise TypeError("proposal must be a TradeProposal")
+        if not isinstance(context, RiskContext):
+            raise TypeError("context must be a RiskContext")
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError("decision_id must be non-empty")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("symbol must be non-empty")
+        numeric = {
+            "equity": context.equity,
+            "daily_pnl": context.daily_pnl,
+            "peak_equity": context.peak_equity,
+            "reference_price": context.reference_price,
+            "risk_pct": risk_pct,
+            "contract_value": contract_value,
+            "max_slippage": max_slippage,
+        }
+        for name, value in numeric.items():
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if context.equity <= 0 or context.peak_equity <= 0:
+            raise ValueError("equity and peak_equity must be positive")
+        if context.reference_price <= 0 or contract_value <= 0:
+            raise ValueError("reference_price and contract_value must be positive")
+        if not self.limits.min_risk_pct <= risk_pct <= self.limits.max_risk_pct:
+            raise ValueError(
+                f"risk_pct must be between {self.limits.min_risk_pct} "
+                f"and {self.limits.max_risk_pct}"
+            )
+        if max_slippage < 0:
+            raise ValueError("max_slippage must be non-negative")
+        if context.open_positions < 0 or context.orders_last_minute < 0:
+            raise ValueError("Position and order counts cannot be negative")
+
+        now = _utc_datetime(context.now)
+        self._validate_proposal(proposal)
+        entry_price = sum(proposal.entry_zone) / 2
+        stop_distance = (
+            proposal.entry_zone[0] - proposal.invalidation_level
+            if proposal.side == "long"
+            else proposal.invalidation_level - proposal.entry_zone[1]
+        )
+        if stop_distance <= 0:
+            raise ValueError("Proposal stop must have a positive distance from entry")
+
+        current_drawdown = max(0.0, (context.peak_equity - context.equity) / context.peak_equity)
+        multiplier = 1.0
+        for threshold, tier_multiplier in self.limits.drawdown_tiers:
+            if current_drawdown >= threshold:
+                multiplier = tier_multiplier
+        denominator = stop_distance * contract_value
+        if not math.isfinite(denominator) or denominator <= 0:
+            raise ValueError("stop_distance * contract_value must be finite and positive")
+        effective_risk_pct = risk_pct * multiplier
+        risk_amount = context.equity * effective_risk_pct
+        if not math.isfinite(risk_amount) or risk_amount <= 0:
+            raise ValueError("Calculated risk amount must be finite and positive")
+        units = risk_amount / denominator
+        if not math.isfinite(units) or units <= 0:
+            raise ValueError("Calculated position size must be finite and positive")
+        while units * denominator > risk_amount:
+            units = math.nextafter(units, 0.0)
+        proposed_loss = units * stop_distance * contract_value
+        portfolio_var, portfolio_es = self._portfolio_var_es(context, proposed_loss)
+
+        reasons = []
+        if context.daily_pnl <= -context.equity * self.limits.daily_loss_limit_pct:
+            reasons.append("daily_loss_limit_exceeded")
+        if current_drawdown >= self.limits.max_drawdown_pct:
+            reasons.append("maximum_drawdown_exceeded")
+        if context.open_positions >= self.limits.max_open_positions:
+            reasons.append("maximum_open_positions_reached")
+        if context.orders_last_minute >= self.limits.max_orders_per_minute:
+            reasons.append("maximum_orders_per_minute_reached")
+        if any(
+            not isinstance(window, EventBlackout)
+            for window in context.event_blackouts
+        ):
+            raise TypeError("event_blackouts must contain EventBlackout values")
+        if any(window.contains(now) for window in context.event_blackouts):
+            reasons.append("event_blackout_active")
+        collar_low = context.reference_price * (1 - self.limits.price_collar_pct)
+        collar_high = context.reference_price * (1 + self.limits.price_collar_pct)
+        if (
+            proposal.entry_zone[0] < collar_low
+            or proposal.entry_zone[1] > collar_high
+        ):
+            reasons.append("price_collar_breached")
+        if portfolio_var > context.equity * self.limits.max_var_pct_equity:
+            reasons.append("portfolio_var_limit_exceeded")
+        if portfolio_es > context.equity * self.limits.max_es_pct_equity:
+            reasons.append("portfolio_es_limit_exceeded")
+
+        if reasons:
+            return RiskDecision(
+                approved=False,
+                approval=None,
+                rejection_reasons=tuple(reasons),
+                units=0.0,
+                risk_amount=0.0,
+                portfolio_var=portfolio_var,
+                portfolio_es=portfolio_es,
+            )
+
+        approval = RiskApproval(
+            decision_id=decision_id,
+            symbol=symbol.strip(),
+            side=proposal.side,
+            units=units,
+            entry_price=entry_price,
+            stop=proposal.invalidation_level,
+            target=proposal.target_level,
+            expires_at=now + self.approval_ttl,
+            max_slippage=max_slippage,
+            signature="",
+        )
+        approval = RiskApproval(
+            **{
+                **approval.__dict__,
+                "signature": self._signature(approval.signed_fields()),
+            }
+        )
+        return RiskDecision(
+            approved=True,
+            approval=approval,
+            rejection_reasons=(),
+            units=units,
+            risk_amount=proposed_loss,
+            portfolio_var=portfolio_var,
+            portfolio_es=portfolio_es,
+        )
+
+    def verify_approval(
+        self,
+        approval: RiskApproval,
+        *,
+        now: datetime | str | None = None,
+    ) -> bool:
+        """Check field integrity and expiry before broker submission."""
+        if not isinstance(approval, RiskApproval) or not approval.signature:
+            return False
+        try:
+            current_time = _utc_datetime(now or datetime.now(timezone.utc))
+            expiry = _utc_datetime(approval.expires_at)
+            expected = self._signature(approval.signed_fields())
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return current_time < expiry and hmac.compare_digest(expected, approval.signature)
+
+    def _signature(self, fields: dict[str, Any]) -> str:
+        canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hmac.new(
+            self._secret_key,
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _portfolio_var_es(
+        self,
+        context: RiskContext,
+        proposed_loss: float,
+    ) -> tuple[float, float]:
+        returns = np.asarray(context.portfolio_returns, dtype=float)
+        if returns.ndim != 1 or returns.size == 0:
+            raise ValueError("portfolio_returns must contain at least one observation")
+        if not np.isfinite(returns).all():
+            raise ValueError("portfolio_returns must contain only finite values")
+        losses = -returns * context.equity
+        if not np.isfinite(losses).all():
+            raise ValueError("Portfolio return losses must be finite")
+        var = float(np.quantile(losses, self.limits.var_confidence, method="higher"))
+        tail_losses = losses[losses >= var]
+        es = float(np.mean(tail_losses))
+        return max(0.0, var) + proposed_loss, max(0.0, es) + proposed_loss
+
+    @staticmethod
+    def _validate_proposal(proposal: TradeProposal) -> None:
+        if proposal.side not in ("long", "short"):
+            raise ValueError("Proposal side must be 'long' or 'short'")
+        if len(proposal.entry_zone) != 2:
+            raise ValueError("entry_zone must contain two prices")
+        values = (
+            *proposal.entry_zone,
+            proposal.invalidation_level,
+            proposal.target_level,
+            proposal.risk_reward_ratio,
+        )
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Proposal prices and risk/reward must be finite")
+        low, high = proposal.entry_zone
+        if low <= 0 or high < low or proposal.invalidation_level <= 0 or proposal.target_level <= 0:
+            raise ValueError("Proposal prices must be positive and entry_zone ordered")
+        if proposal.side == "long" and not (
+            proposal.invalidation_level < low <= high < proposal.target_level
+        ):
+            raise ValueError("Long proposal must have stop < entry zone < target")
+        if proposal.side == "short" and not (
+            proposal.target_level < low <= high < proposal.invalidation_level
+        ):
+            raise ValueError("Short proposal must have target < entry zone < stop")
+        if proposal.risk_reward_ratio <= 0:
+            raise ValueError("risk_reward_ratio must be positive")
+
+
+__all__ = [
+    "EventBlackout",
+    "RiskApproval",
+    "RiskContext",
+    "RiskDecision",
+    "RiskGate",
+    "RiskLimits",
+]

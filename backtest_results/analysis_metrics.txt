@@ -1,0 +1,112 @@
+Backtest performance metrics
+Date range: 2020-06-01 to 2020-09-20
+Instrument universe: csi300
+
+[last]
+Benchmark:
+  mean: 0.00271884
+  std: 0.01517887
+  annualized_return: 0.64708424
+  information_ratio: 2.76333045
+  max_drawdown: -0.07148051
+Excess Return Without Cost:
+  mean: 0.00064207
+  std: 0.00588073
+  annualized_return: 0.15281374
+  information_ratio: 1.68438986
+  max_drawdown: -0.02683435
+Excess Return With Cost:
+  mean: 0.00049280
+  std: 0.00588748
+  annualized_return: 0.11728647
+  information_ratio: 1.29130904
+  max_drawdown: -0.02873522
+Portfolio Return With Cost:
+  mean: 0.00321164
+  std: 0.01619776
+  annualized_return: 0.76437073
+  information_ratio: 3.05886704
+  max_drawdown: -0.05573802
+  total_return: 0.27139768
+
+[mean]
+Benchmark:
+  mean: 0.00271884
+  std: 0.01517887
+  annualized_return: 0.64708424
+  information_ratio: 2.76333045
+  max_drawdown: -0.07148051
+Excess Return Without Cost:
+  mean: 0.00086976
+  std: 0.00581353
+  annualized_return: 0.20700229
+  information_ratio: 2.30805856
+  max_drawdown: -0.02506272
+Excess Return With Cost:
+  mean: 0.00072662
+  std: 0.00581644
+  annualized_return: 0.17293449
+  information_ratio: 1.92724018
+  max_drawdown: -0.02687174
+Portfolio Return With Cost:
+  mean: 0.00344546
+  std: 0.01627187
+  annualized_return: 0.82001875
+  information_ratio: 3.26661357
+  max_drawdown: -0.06628704
+  total_return: 0.29459931
+
+[max]
+Benchmark:
+  mean: 0.00271884
+  std: 0.01517887
+  annualized_return: 0.64708424
+  information_ratio: 2.76333045
+  max_drawdown: -0.07148051
+Excess Return Without Cost:
+  mean: -0.00052861
+  std: 0.00524711
+  annualized_return: -0.12580889
+  information_ratio: -1.55418524
+  max_drawdown: -0.03453077
+Excess Return With Cost:
+  mean: -0.00066461
+  std: 0.00525923
+  annualized_return: -0.15817704
+  information_ratio: -1.94954194
+  max_drawdown: -0.04194352
+Portfolio Return With Cost:
+  mean: 0.00205423
+  std: 0.01593922
+  annualized_return: 0.48890721
+  information_ratio: 1.98824950
+  max_drawdown: -0.07735489
+  total_return: 0.16220068
+
+[min]
+Benchmark:
+  mean: 0.00271884
+  std: 0.01517887
+  annualized_return: 0.64708424
+  information_ratio: 2.76333045
+  max_drawdown: -0.07148051
+Excess Return Without Cost:
+  mean: 0.00087965
+  std: 0.00549743
+  annualized_return: 0.20935764
+  information_ratio: 2.46854347
+  max_drawdown: -0.02968915
+Excess Return With Cost:
+  mean: 0.00073531
+  std: 0.00550034
+  annualized_return: 0.17500341
+  information_ratio: 2.06237874
+  max_drawdown: -0.03151054
+Portfolio Return With Cost:
+  mean: 0.00345415
+  std: 0.01596597
+  annualized_return: 0.82208767
+  information_ratio: 3.33760002
+  max_drawdown: -0.05968276
+  total_return: 0.29597764
+

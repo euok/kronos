@@ -1,0 +1,413 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import random
+
+import pytest
+
+from services.agents.trigger_agent import TradeProposal
+from services.execution.oms import (
+    DuplicateDecisionError,
+    InvalidApprovalError,
+    MockBroker,
+    OrderManagementSystem,
+    OrderState,
+)
+from services.risk.risk_gate import (
+    EventBlackout,
+    RiskContext,
+    RiskGate,
+    RiskLimits,
+)
+
+
+NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
+SECRET = b"unit-test-risk-key-with-at-least-32-bytes"
+
+
+def proposal(*, side="long", entry=100.0, stop=95.0, target=110.0):
+    return TradeProposal(
+        side=side,
+        entry_zone=(entry, entry),
+        invalidation_level=stop,
+        target_level=target,
+        risk_reward_ratio=2.0,
+    )
+
+
+def context(**overrides):
+    values = {
+        "equity": 100_000.0,
+        "daily_pnl": 0.0,
+        "peak_equity": 100_000.0,
+        "open_positions": 0,
+        "orders_last_minute": 0,
+        "reference_price": 100.0,
+        "now": NOW,
+        "event_blackouts": (),
+        "portfolio_returns": (-0.001, -0.0005, 0.0, 0.0005, 0.001),
+    }
+    return RiskContext(**{**values, **overrides})
+
+
+def gate(**kwargs):
+    return RiskGate(SECRET, **kwargs)
+
+
+def approve(
+    risk_gate=None,
+    *,
+    proposal_data=None,
+    context_data=None,
+    decision_id="decision-1",
+    risk_pct=0.0025,
+    contract_value=1.0,
+    max_slippage=0.25,
+):
+    return (risk_gate or gate()).evaluate(
+        proposal_data or proposal(),
+        context_data or context(),
+        decision_id=decision_id,
+        symbol="TEST",
+        risk_pct=risk_pct,
+        contract_value=contract_value,
+        max_slippage=max_slippage,
+    )
+
+
+def test_risk_gate_sizes_positions_from_stop_distance_and_signs_approval():
+    risk_gate = gate()
+    result = approve(risk_gate, risk_pct=0.005, contract_value=2.0)
+
+    assert result.approved
+    assert result.approval is not None
+    assert result.units == pytest.approx((100_000 * 0.005) / (5 * 2))
+    assert result.risk_amount == pytest.approx(500)
+    assert result.approval.stop == 95.0
+    assert result.approval.target == 110.0
+    assert result.approval.max_slippage == 0.25
+    assert risk_gate.verify_approval(result.approval, now=NOW)
+
+
+def test_hmac_approval_is_bound_to_secret_fields_and_expiry():
+    risk_gate = gate()
+    result = approve(risk_gate)
+    assert result.approval is not None
+    approval = result.approval
+
+    assert not RiskGate(b"different-unit-test-key-with-32-bytes").verify_approval(
+        approval,
+        now=NOW,
+    )
+    assert not risk_gate.verify_approval(
+        replace(approval, target=approval.target + 1),
+        now=NOW,
+    )
+    assert not risk_gate.verify_approval(
+        approval,
+        now=approval.expires_at + timedelta(microseconds=1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("side", "zone", "stop", "target", "worst_entry"),
+    [
+        ("long", (100.0, 105.0), 95.0, 115.0, 100.0),
+        ("short", (95.0, 100.0), 105.0, 85.0, 100.0),
+    ],
+)
+def test_position_size_uses_closest_possible_in_zone_stop_distance(
+    side, zone, stop, target, worst_entry
+):
+    proposal_data = TradeProposal(
+        side=side,
+        entry_zone=zone,
+        invalidation_level=stop,
+        target_level=target,
+        risk_reward_ratio=2.0,
+    )
+    result = approve(
+        gate(limits=RiskLimits(price_collar_pct=0.1)),
+        proposal_data=proposal_data,
+        context_data=context(reference_price=sum(zone) / 2),
+        risk_pct=0.005,
+    )
+
+    assert result.approved
+    assert result.units == pytest.approx((100_000 * 0.005) / abs(worst_entry - stop))
+    assert result.units * abs(worst_entry - stop) <= 100_000 * 0.005
+    assert result.approval.entry_price == pytest.approx(sum(zone) / 2)
+
+
+def test_property_position_sizing_never_exceeds_requested_risk():
+    rng = random.Random(1717)
+    risk_gate = gate()
+
+    for index in range(100):
+        equity = rng.uniform(10_000, 1_000_000)
+        stop_distance = rng.uniform(0.1, 25.0)
+        contract_value = rng.uniform(0.1, 10.0)
+        risk_pct = rng.uniform(0.0025, 0.005)
+        entry = rng.uniform(100, 500)
+        result = approve(
+            risk_gate,
+            proposal_data=proposal(entry=entry, stop=entry - stop_distance, target=entry + 2 * stop_distance),
+            context_data=context(equity=equity, peak_equity=equity, reference_price=entry),
+            decision_id=f"property-{index}",
+            risk_pct=risk_pct,
+            contract_value=contract_value,
+        )
+
+        assert result.approved
+        assert result.units * stop_distance * contract_value <= equity * risk_pct * (1 + 1e-12)
+        assert risk_gate.verify_approval(result.approval, now=NOW)
+
+
+def test_gate_vetoes_risk_pct_outside_supported_range():
+    for risk_pct in (0.00249, 0.00501, 0.01):
+        with pytest.raises(ValueError, match="risk_pct"):
+            approve(risk_pct=risk_pct)
+
+
+@pytest.mark.parametrize(
+    ("updates", "reason"),
+    [
+        ({"daily_pnl": -2_000.0}, "daily_loss_limit_exceeded"),
+        ({"equity": 79_000.0}, "maximum_drawdown_exceeded"),
+        ({"open_positions": 5}, "maximum_open_positions_reached"),
+        ({"orders_last_minute": 10}, "maximum_orders_per_minute_reached"),
+        ({"reference_price": 110.0}, "price_collar_breached"),
+        (
+            {
+                "event_blackouts": (
+                    EventBlackout(NOW - timedelta(minutes=5), NOW + timedelta(minutes=5)),
+                )
+            },
+            "event_blackout_active",
+        ),
+    ],
+)
+def test_guardrails_veto_without_issuing_approval(updates, reason):
+    result = approve(context_data=context(**updates))
+
+    assert not result.approved
+    assert result.approval is None
+    assert result.units == 0
+    assert reason in result.rejection_reasons
+
+
+def test_gate_enforces_historical_var_and_expected_shortfall_limits():
+    strict_limits = RiskLimits(
+        max_var_pct_equity=0.01,
+        max_es_pct_equity=0.01,
+    )
+    result = approve(
+        gate(limits=strict_limits),
+        context_data=context(portfolio_returns=(-0.03, -0.02, -0.01, 0.0, 0.001)),
+    )
+
+    assert not result.approved
+    assert result.approval is None
+    assert result.portfolio_var > 1_000
+    assert result.portfolio_es > 1_000
+    assert "portfolio_var_limit_exceeded" in result.rejection_reasons
+    assert "portfolio_es_limit_exceeded" in result.rejection_reasons
+
+
+def test_drawdown_tier_reduces_size_but_maximum_drawdown_vetoes():
+    risk_gate = gate()
+    tiered = approve(
+        risk_gate,
+        context_data=context(equity=94_000, peak_equity=100_000),
+    )
+    baseline = approve(risk_gate, decision_id="baseline")
+
+    assert tiered.approved and baseline.approved
+    assert tiered.units == pytest.approx(baseline.units * 0.94 * 0.75)
+    assert not approve(
+        risk_gate,
+        context_data=context(equity=80_000, peak_equity=100_000),
+    ).approved
+
+
+def test_risk_gate_rejects_malformed_trade_geometry():
+    invalid_long = proposal(stop=101, target=110)
+
+    with pytest.raises(ValueError, match="Long proposal"):
+        approve(proposal_data=invalid_long)
+
+
+def test_oms_rejects_unsigned_altered_and_expired_approvals():
+    risk_gate = gate()
+    broker = MockBroker()
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate).approval
+    assert approval is not None
+    try:
+        with pytest.raises(InvalidApprovalError):
+            oms.submit(None, now=NOW)
+        with pytest.raises(InvalidApprovalError):
+            oms.submit(replace(approval, units=approval.units * 100), now=NOW)
+        with pytest.raises(InvalidApprovalError):
+            oms.submit(approval, now=approval.expires_at)
+        assert broker.place_order_calls == 0
+    finally:
+        oms.shutdown()
+
+
+def test_oms_submits_with_server_side_protections_and_blocks_double_fire():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="one-shot").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+
+        assert order.state is OrderState.NEW
+        assert order.order_id == oms.order_id_for_decision("one-shot")
+        assert order.server_side_protection
+        assert (order.stop_loss, order.take_profit) == (95.0, 110.0)
+        with pytest.raises(DuplicateDecisionError):
+            oms.submit(approval, now=NOW)
+        assert broker.place_order_calls == 1
+        assert len(broker.list_orders()) == 1
+    finally:
+        oms.shutdown()
+
+
+def test_oms_rehydrates_broker_orders_and_prevents_duplicate_after_restart():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    first_oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="survives-restart").approval
+    assert approval is not None
+    try:
+        original_order = first_oms.submit(approval, now=NOW)
+    finally:
+        first_oms.shutdown()
+
+    restarted_oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    try:
+        reconciliation = restarted_oms.reconcile_once()
+
+        assert original_order.order_id in {
+            order.order_id for order in restarted_oms.orders
+        }
+        assert restarted_oms.orders[0].decision_id == "survives-restart"
+        assert original_order.order_id in reconciliation.updated_order_ids
+        with pytest.raises(DuplicateDecisionError):
+            restarted_oms.submit(approval, now=NOW)
+        assert broker.place_order_calls == 1
+    finally:
+        restarted_oms.shutdown()
+
+
+def test_oms_tracks_pending_to_new_order_transition():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False, auto_ack=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="pending-order").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        assert order.state is OrderState.PENDING
+
+        broker.acknowledge_order(order.order_id)
+        oms.reconcile_once()
+        assert oms.orders[0].state is OrderState.NEW
+    finally:
+        oms.shutdown()
+
+
+def test_oms_cancels_broker_order_when_server_protection_is_not_confirmed():
+    class UnprotectedBroker(MockBroker):
+        def place_order(self, order_id, approval):
+            broker_order = super().place_order(order_id, approval)
+            return replace(broker_order, server_side_protection=False)
+
+    risk_gate = gate()
+    broker = UnprotectedBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="unprotected").approval
+    assert approval is not None
+    try:
+        with pytest.raises(RuntimeError, match="server-side stop and target"):
+            oms.submit(approval, now=NOW)
+        assert broker.list_orders()[0].state is OrderState.CANCELED
+        assert oms.orders == ()
+    finally:
+        oms.shutdown()
+
+
+def test_oms_reconciles_partial_and_full_fills_from_broker_truth():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="fill-me").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        broker.fill_order(order.order_id, order.units / 2)
+
+        partial = oms.reconcile_once()
+        assert partial.positions_match is False
+        assert oms.orders[0].state is OrderState.PARTIAL
+        assert oms.positions[0].units == pytest.approx(order.units / 2)
+
+        broker.fill_order(order.order_id, order.units / 2)
+        filled = oms.reconcile_once()
+        assert not filled.positions_match
+        assert oms.orders[0].state is OrderState.FILLED
+        assert oms.positions[0].units == pytest.approx(order.units)
+        assert oms.reconcile_once().positions_match
+    finally:
+        oms.shutdown()
+
+
+def test_global_kill_switch_cancels_orders_flattens_positions_and_stays_latched():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="kill-me").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        broker.fill_order(order.order_id, order.units / 2)
+
+        result = oms.global_kill_switch()
+
+        assert oms.kill_switch_active
+        assert result.canceled_order_ids == (order.order_id,)
+        assert len(result.flattened_positions) == 1
+        assert broker.list_positions() == ()
+        assert oms.positions == ()
+        assert broker.list_orders()[0].state is OrderState.CANCELED
+        with pytest.raises(InvalidApprovalError, match="kill switch"):
+            oms.submit(
+                approve(risk_gate, decision_id="after-kill").approval,
+                now=NOW,
+            )
+    finally:
+        oms.shutdown()
+
+
+def test_mock_broker_supports_rejected_and_canceled_states():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    first_approval = approve(risk_gate, decision_id="cancel-me").approval
+    second_approval = approve(risk_gate, decision_id="reject-me").approval
+    assert first_approval is not None and second_approval is not None
+    try:
+        first = oms.submit(first_approval, now=NOW)
+        second = oms.submit(second_approval, now=NOW)
+        broker.cancel_order(first.order_id)
+        broker.reject_order(second.order_id)
+        oms.reconcile_once()
+
+        assert {order.state for order in oms.orders} == {
+            OrderState.CANCELED,
+            OrderState.REJECTED,
+        }
+    finally:
+        oms.shutdown()
