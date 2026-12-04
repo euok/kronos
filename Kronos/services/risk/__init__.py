@@ -7,6 +7,7 @@ from .risk_gate import (
     RiskDecision,
     RiskGate,
     RiskLimits,
+    RiskMode,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "RiskDecision",
     "RiskGate",
     "RiskLimits",
+    "RiskMode",
 ]

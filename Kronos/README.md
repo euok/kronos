@@ -238,9 +238,9 @@ Each result includes independently sampled OHLC path DataFrames and a SHA-256 fi
 
 #### Macro and trigger agents
 
-`services/agents/macro_agent.py` accepts an injected event extractor, validates its JSON-shaped result, and automatically schedules UTC blackout windows around configured high-impact releases. `services/agents/trigger_agent.py` provides deterministic swing, order-block, liquidity-sweep, and fair-value-gap detectors, then gates a `TradeProposal` on forecast direction, matching structure, macro blackout status, normal spread, and forecast edge.
+`services/agents/macro_agent.py` accepts an injected event extractor, validates its JSON-shaped result, and automatically schedules UTC blackout windows around configured high-impact releases. Its filtered regime engine computes normalized Bandt-Pompe permutation entropy from lagged close returns and maintains variance-ordered `CALM`, `ELEVATED`, and `STRESSED` labels with consecutive-bar hysteresis. `services/agents/trigger_agent.py` provides deterministic swing, order-block, liquidity-sweep, and fair-value-gap detectors, then gates a `TradeProposal` on forecast direction, matching structure, macro blackout status, normal spread, and forecast edge.
 
-The trigger's `spread`, `commission`, and `slippage` arguments are per-unit cost amounts in the same price units as the forecast. Their sum is treated as round-trip cost; an edge must be strictly greater than twice that sum. Configure and validate those values for the target venue before live use.
+The trigger calibrates stop risk from historical bar volatility scaled by `sqrt(pred_len)`, capped by local swing structure and rounded to the instrument tick. Approval requires forecast alpha to strictly exceed round-trip spread, estimated slippage, round-trip fees, and the configured uncertainty multiple of forecast standard deviation. Supply these cost inputs in the forecast's price units and validate them for the target venue before use.
 
 ```python
 from services.agents import MacroAgent, evaluate_trade_setup
@@ -266,17 +266,37 @@ if decision.approved:
 
 The macro module does not generate trade proposals, and the extractor/market data integrations are supplied by the calling application. These structure rules are deterministic heuristics, not execution or investment advice.
 
+Replay uses `services/execution/exit_supervisor.py` to process completed OHLC bars without future-bar look-ahead: it can take a partial profit at +1R, move the stop to break-even plus estimated fees, trail after +1.5R, and close at the configured maximum holding horizon. Generated exits are LIMIT orders with a protective price collar; replay records each exit reason and models fills at the adverse collar boundary. This remains a simplified simulation and is not a venue execution guarantee.
+
 #### Deterministic risk gate and OMS
 
 `services/risk/risk_gate.py` applies deterministic position sizing and configurable daily-loss, drawdown-tier, position-count, order-rate, price-collar, blackout, historical VaR, and expected-shortfall checks. Historical portfolio VaR/ES are calculated at the configured confidence from `RiskContext.portfolio_returns`; the candidate's full stop-loss exposure is added conservatively to both measures. Configure `RiskLimits` for the venue and portfolio before use.
 
-The risk gate requires an application-managed secret of at least 32 bytes. Keep it outside source control and use a managed secret store in deployed systems. Each passing decision returns an HMAC-signed, expiring `RiskApproval`; the OMS validates the signature and expiry before every submission.
+The risk gate requires an application-managed secret of at least 32 bytes. Keep it outside source control and use a managed secret store in deployed systems. Each passing decision returns an HMAC-signed, expiring `RiskApproval`; the OMS validates the signature and expiry before every submission. The signature includes inward-rounded `collar_min_price` and `collar_max_price`, so downstream child limits cannot widen the approved price range.
+
+`RiskGate` defaults to the T+0 registry in `services/instruments.py` (`XAU/USD`, `EUR/USD`, and `BTC/USDT`). These starter specifications are simulation-only and must be checked against the selected venue's contract, tick, lot, settlement, and USD-notional rules before any live use. Register a custom T+0 replay symbol by constructing an `InstrumentSpec` and passing the result of `register_replay_instrument(spec, existing_registry)` as `instrument_specs` to `RiskGate`; the helper rejects T+1 instruments. The gate rejects unregistered symbols, non-T+0 specifications, off-tick prices, below-minimum/above-maximum quantities, and notional-limit breaches. Prices are rounded conservatively (buy up, sell down), and quantities are floored to lot steps. `RiskGate.limits` and its instrument registry are read-only; `limits_digest` hashes the active risk limits and complete specification table and is included in each A6 replay startup event.
 
 ```python
 from services.execution import MockBroker, OrderManagementSystem
+from services.instruments import InstrumentSpec, register_replay_instrument
 from services.risk import RiskContext, RiskGate, RiskLimits
 
-gate = RiskGate(secret_key, limits=RiskLimits())
+registry = register_replay_instrument(
+    InstrumentSpec(
+        symbol="SYMBOL",
+        asset_class="FX",
+        tick_size=0.00001,
+        lot_step=1000,
+        min_lot=1000,
+        max_lot=1_000_000,
+        max_notional_usd=500_000,
+    )
+)
+gate = RiskGate(
+    secret_key,
+    limits=RiskLimits(),
+    instrument_specs=registry,
+)
 decision = gate.evaluate(
     proposal,
     portfolio_context,  # RiskContext with current equity, controls and returns
@@ -291,15 +311,27 @@ if decision.approved:
     order = oms.submit(decision.approval)
 ```
 
-Position size is `equity * effective_risk_pct / (stop_distance * contract_value)`. For a long entry zone, the stop distance is measured from the zone's lower bound; for a short, from its upper bound, conservatively sizing for the in-zone fill closest to the stop. The signed execution price remains the zone midpoint. `effective_risk_pct` applies the configured drawdown-tier multiplier. The mock adapter attaches stop and target levels to its broker-side order record, supports fills and reconciliation, and can be used without a live broker. Replace it with a `BrokerAdapter` implementation for a venue that confirms server-side protective orders. The broker adapter must persist and return the `decision_id` (for example as a broker client-order ID), allowing OMS reconciliation to restore tracked orders after a process restart. The OMS starts periodic reconciliation by default; call `shutdown()` during orderly application teardown. Its global kill switch is latched and blocks later submissions.
+Position size is based on `equity * effective_risk_pct / (stop_distance * contract_value * contract_multiplier)`, where stop distance is measured from the signed, tick-quantized entry limit to the stop. This prevents a wide entry zone from being sized using a closer, lower-risk price than the one the OMS may actually submit. Quantity is then floored to the instrument's lot step; the gate rejects the result if it falls below minimum lot, exceeds maximum lot, or breaches maximum USD notional. `effective_risk_pct` applies the configured drawdown-tier multiplier. The policy digest is deterministic for the active immutable limits and instrument table. The mock adapter attaches stop and target levels to its broker-side order record, supports fills and reconciliation, and can be used without a live broker. Replace it with a `BrokerAdapter` implementation for a venue that confirms server-side protective orders. The broker adapter must persist and return the `decision_id` (for example as a broker client-order ID), allowing OMS reconciliation to restore tracked orders after a process restart. The OMS starts periodic reconciliation by default; call `shutdown()` during orderly application teardown. Its global kill switch is latched and blocks later submissions. Orders with state `UNKNOWN` are counted at their full approved quantity in worst-case exposure and keep reconciliation halted until broker truth resolves them.
+
+`services/execution/execution_slicer.py` creates reproducible child-order plans with lot-step sizing jitter and a three-level passive-to-collared limit ladder. Every child price stays inside the signed approval collar. `ConductSurveillanceGuard` enforces a minimum resting lifetime and a configurable cancel-to-fill ratio; `OrderManagementSystem.cancel_order()` consults it before contacting an adapter. `services/execution/watchdog.py` runs an independent daemon heartbeat monitor and, when live positions or active orders exist, invokes the OMS kill switch and records an A6 alert on timeout.
+
+`services/execution/brokers.py` contains standard-library HTTP adapters for OANDA practice (`OANDA_PRACTICE_TOKEN`, `OANDA_ACCOUNT_ID`) and Binance Spot testnet (`BINANCE_TESTNET_API_KEY`, `BINANCE_TESTNET_SECRET`). OANDA supports protected EUR/USD and XAU/USD limit orders; Binance submits a BTC/USDT OTOCO limit entry with attached stop/target legs and supports long spot exposure. Both adapters reject their live hostnames unless constructed with the explicit `allow_live=True` override. The Binance adapter is long-only and the adapters require venue-specific validation; they are sandbox integrations, not production certification. HTTP timeouts and submission-side 5xx responses become `UNKNOWN`, trigger OMS reconciliation, and retain full-size worst-case exposure until a venue sync resolves the state.
 
 #### Post-trade audit and historical replay
 
-`services/audit/audit_service.py` stores immutable, append-only component events with canonical JSON payloads, stage latency, and a SHA-256 hash chain. It records forecasts, macro assessments, trigger decisions, signed A4 approvals/vetoes, OMS states/fills, execution slippage, and replay outcomes. When a file path is supplied, records are fsynced as JSON Lines and the existing hash chain is verified when reopened.
+`services/audit/audit_service.py` stores immutable, append-only component events with canonical JSON payloads, stage latency, and a SHA-256 hash chain. It records forecasts, macro assessments, trigger decisions, signed A4 approvals/vetoes, OMS states/fills, execution slippage, implementation-shortfall TCA, and replay outcomes. When a file path is supplied, records are fsynced as JSON Lines and the existing hash chain is verified when reopened.
 
-`services/replay/replay_runner.py` steps through a CSV, DataFrame, or directory of CSV files, passing only each historical lookback to the forecaster and using the next `pred_len` bars as the replay horizon. It requires `MockBroker` and will not run against a live broker. Supply the production forecaster, macro agent, risk gate, OMS, and audit service; A3 defaults to `evaluate_trade_setup`. Metrics are based on realized mock fills and conservative stop-first exits, and should be treated as replay diagnostics rather than live-performance guarantees.
+`services/replay/replay_runner.py` steps through a CSV, DataFrame, or directory of CSV files, passing only each historical lookback to the forecaster and using the next `pred_len` bars as the replay horizon. It requires `MockBroker` and will not run against a live broker. Supply the production forecaster, macro agent, risk gate, OMS, and audit service; A3 defaults to `evaluate_trade_setup`. It records the delay, execution, fee, and opportunity-cost components of Implementation Shortfall, along with available 1/3/6-bar post-fill markouts, in A6 `tca_recorded` events and `ReplayResult.tca_metrics`. OMS reconciliation is checked before each evaluation, and a latched reconciliation fault blocks risk-increasing decisions. Metrics are based on realized mock fills and the stateful, collared exit supervisor, and should be treated as replay diagnostics rather than live-performance guarantees.
 
-The project-root [`run_replay.py`](run_replay.py) wires these services to the pretrained Kronos-small model and defaults to `data/historical_prices.csv`, a 400-bar lookback, 120-bar horizon, 30 forecast paths, and a 1 bps spread estimate. If the CSV is absent, it writes a reproducible 520-bar synthetic OHLCV sample so the replay has enough rows for one forecast window. Run `python run_replay.py --data data/historical_prices.csv`. Set `KRONOS_RISK_HMAC_KEY` to a secret of at least 32 bytes for repeatable approval verification; if omitted, a temporary key is generated for the paper replay only. The default commission is an illustrative USD 0.005 per unit and can be changed with `--commission-per-unit`; tune it for the instrument. The script uses an empty macro-event feed unless one is supplied in code, so it does not represent scheduled release blackouts by default. The script still requires model weights to be cached locally or downloadable from Hugging Face.
+`services/tca.py` also provides a standalone `SlippageCalibrator`. It only accepts realized TCA records, gates updates on `min_samples`, bounds each update by `max_step_bps`, and supports rollback snapshots. It has no connection to risk limits or kill-switch thresholds; calibrated values require an explicit, separately reviewed integration before they can affect execution policy.
+
+#### Continuous paper-soak supervision
+
+`python run_paper_soak.py --max-cycles 3` starts a bounded monitor loop; `--max-cycles 0` runs until interrupted. The supervisor reconciles the OMS before each strategy cycle, pulses its independent dead-man watchdog, checks `logs/KILL_SWITCH.flag`, verifies the A6 chain, and atomically publishes `logs/paper_soak_state.json`. `--broker` supports `mock`, OANDA practice, and Binance testnet, with their corresponding credentials required for the remote sandbox adapters. `--symbols` must match both the approved T+0 registry and the selected broker.
+
+No live market-data feed or alpha strategy is configured by default. Without `--cycle-provider module:factory`, the runner is monitor-only and deliberately creates no entries. For deterministic historical/mock bars, configure `--cycle-provider services.replay.replay_runner:get_soak_cycle_provider`; this cycles through `data/historical_prices.csv` when present (or a seeded synthetic stream otherwise), reports bars/regime telemetry, and does not create orders or claim to produce alpha. A provider factory receives `oms`, `risk_gate`, `audit_service`, and `symbols`, and returns a cycle function which receives `cycle`, `exit_supervisor`, and `tca_tracker`. Market bars and forecast-horizon metadata are included in soak state and A6 cycle records. The former Flask operations dashboard is deprecated and its launcher is disabled; use the authenticated PAPER/REPLAY console documented in [`console/README.md`](console/README.md). The Flask module is retained temporarily for compatibility tests only.
+
+The project-root [`run_replay.py`](run_replay.py) wires these services to the pretrained Kronos-small model and defaults to `data/historical_prices.csv`, a 400-bar lookback, 120-bar horizon, 30 forecast paths, and a 1 bps spread estimate. If the CSV is absent, it writes a reproducible 2,000-bar synthetic OHLCV sample. Run `python run_replay.py --data data/historical_prices.csv --symbol XAU/USD --seed 42`; the symbol must be present in the approved T+0 registry, and unknown symbols fail startup rather than silently producing a replay with no eligible orders. The sample price data is synthetic and is not representative of XAU/USD or a venue. `KRONOS_RISK_HMAC_KEY` is required and must contain at least 32 bytes; replay startup fails if it is missing or too short. Replay records the seed, model/tokenizer identifiers, and active `limits_digest` in its A6 startup audit event. The default maximum market-data/heartbeat age is 86,400 seconds; override it with `--max-data-age-seconds`. The replay runner uses its simulated event time as heartbeat, so this check does not establish a live-feed heartbeat. The default commission is an illustrative USD 0.005 per unit and can be changed with `--commission-per-unit`; tune it for the instrument. The script uses an empty macro-event feed unless one is supplied in code, so it does not represent scheduled release blackouts by default. The script still requires model weights to be cached locally or downloadable from Hugging Face.
 
 
 ## 🔧 Finetuning on Your Own Data (A-Share Market Example)

@@ -1,10 +1,18 @@
+import json
+
+import numpy as np
 import pandas as pd
+import pytest
 
 from run_replay import (
     INITIAL_EQUITY,
     SYNTHETIC_SAMPLE_ROWS,
+    _arguments,
     _load_pretrained_component,
+    _replay_diagnostics,
+    _replay_window_count,
     _load_risk_secret,
+    main,
     generate_synthetic_csv,
 )
 from services.replay.replay_runner import load_market_data
@@ -30,13 +38,150 @@ def test_synthetic_csv_generator_produces_default_replay_input(tmp_path):
     assert "amount" in loaded.columns
 
 
-def test_driver_uses_ephemeral_hmac_secret_when_not_configured(monkeypatch, capsys):
+def test_synthetic_csv_generator_contains_distinct_market_regimes(tmp_path):
+    path = generate_synthetic_csv(tmp_path / "regimes.csv")
+    frame = pd.read_csv(path)
+    close_returns = np.log(frame["close"] / frame["close"].shift(1)).iloc[1:]
+    up_end, range_end, pullback_end = (
+        int(SYNTHETIC_SAMPLE_ROWS * fraction) for fraction in (0.35, 0.60, 0.80)
+    )
+    up = close_returns.iloc[: up_end - 1]
+    ranging = close_returns.iloc[up_end - 1 : range_end - 1]
+    pullback = close_returns.iloc[range_end - 1 : pullback_end - 1]
+    recovery = close_returns.iloc[pullback_end - 1 :]
+
+    assert up.mean() > 0
+    assert abs(ranging.mean()) < up.mean()
+    assert pullback.mean() < 0
+    assert pullback.std() > ranging.std() * 2
+    assert recovery.mean() > 0
+    assert (frame["high"] > frame[["open", "close"]].max(axis=1)).all()
+    assert (frame["low"] < frame[["open", "close"]].min(axis=1)).all()
+    assert frame["volume"].nunique() > 100
+    assert frame["volume"].iloc[range_end:pullback_end].median() > frame[
+        "volume"
+    ].iloc[up_end:range_end].median()
+
+
+def test_replay_cli_exposes_bar_generation_and_stride_options():
+    defaults = _arguments([])
+    configured = _arguments(
+        [
+            "--bars",
+            "1500",
+            "--step",
+            "8",
+            "--regenerate",
+            "--debug",
+        ]
+    )
+
+    assert defaults.bars == SYNTHETIC_SAMPLE_ROWS == 2_000
+    assert defaults.step == 5
+    assert defaults.regenerate is False
+    assert defaults.seed == 42
+    assert defaults.max_data_age_seconds == 86_400
+    assert configured.bars == 1_500
+    assert configured.step == 8
+    assert configured.regenerate is True
+    assert configured.debug is True
+
+
+def test_replay_window_count_uses_available_rows_and_stride():
+    assert _replay_window_count(520, lookback=400, pred_len=120, stride=5) == 1
+    assert _replay_window_count(2_000, lookback=400, pred_len=120, stride=5) == 297
+
+
+def test_replay_diagnostics_summarize_only_requested_run(tmp_path):
+    audit_path = tmp_path / "audit.jsonl"
+    events = [
+        {
+            "run_id": "selected",
+            "component": "A3",
+            "event_type": "trigger_decision",
+            "payload": {
+                "proposal": None,
+                "rejection_reasons": ["no_market_structure", "low_confidence"],
+            },
+        },
+        {
+            "run_id": "selected",
+            "component": "A3",
+            "event_type": "trigger_decision",
+            "payload": {
+                "proposal": None,
+                "rejection_reasons": ["no_market_structure"],
+            },
+        },
+        {
+            "run_id": "selected",
+            "component": "A4",
+            "event_type": "risk_veto",
+            "payload": {"rejection_reasons": ["trigger_not_approved"]},
+        },
+        {
+            "run_id": "selected",
+            "component": "A6",
+            "event_type": "trade_outcome",
+            "payload": {"pnl": 10.0},
+        },
+        {
+            "run_id": "other",
+            "component": "A4",
+            "event_type": "risk_veto",
+            "payload": {},
+        },
+    ]
+    audit_path.write_text(
+        "".join(json.dumps(event) + "\n" for event in events),
+        encoding="utf-8",
+    )
+
+    summary = _replay_diagnostics(audit_path, "selected")
+
+    setups_proposed, rejection_reasons, risk_vetoes, executed_trades = summary
+    assert setups_proposed == 0
+    assert rejection_reasons == {
+        "no_market_structure": 2,
+        "low_confidence": 1,
+    }
+    assert risk_vetoes == 1
+    assert executed_trades == 1
+
+
+def test_driver_requires_hmac_secret_when_not_configured(monkeypatch):
     monkeypatch.delenv("KRONOS_RISK_HMAC_KEY", raising=False)
 
-    secret = _load_risk_secret("KRONOS_RISK_HMAC_KEY")
+    with pytest.raises(ValueError, match="is required"):
+        _load_risk_secret("KRONOS_RISK_HMAC_KEY")
 
-    assert len(secret) == 32
-    assert "temporary process-local HMAC key" in capsys.readouterr().out
+
+def test_driver_rejects_short_hmac_secret(monkeypatch):
+    monkeypatch.setenv("KRONOS_RISK_HMAC_KEY", "too-short")
+
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        _load_risk_secret("KRONOS_RISK_HMAC_KEY")
+
+
+def test_replay_startup_fails_before_model_loading_without_hmac_secret(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.delenv("KRONOS_RISK_HMAC_KEY", raising=False)
+    data_path = tmp_path / "synthetic.csv"
+
+    exit_code = main(
+        [
+            "--data",
+            str(data_path),
+            "--bars",
+            "520",
+            "--max-bars",
+            "520",
+        ]
+    )
+
+    assert exit_code == 1
+    assert "KRONOS_RISK_HMAC_KEY is required" in capsys.readouterr().err
 
 
 def test_mock_account_equity_for_driver_is_one_hundred_thousand():

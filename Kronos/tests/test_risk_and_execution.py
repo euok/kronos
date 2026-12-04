@@ -8,20 +8,35 @@ from services.agents.trigger_agent import TradeProposal
 from services.execution.oms import (
     DuplicateDecisionError,
     InvalidApprovalError,
+    BrokerPosition,
     MockBroker,
     OrderManagementSystem,
+    ReconciliationHaltedError,
     OrderState,
 )
+from services.instruments import InstrumentSpec, register_replay_instrument
 from services.risk.risk_gate import (
     EventBlackout,
     RiskContext,
     RiskGate,
     RiskLimits,
+    RiskMode,
 )
 
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
 SECRET = b"unit-test-risk-key-with-at-least-32-bytes"
+TEST_INSTRUMENTS = register_replay_instrument(
+    InstrumentSpec(
+        symbol="TEST",
+        asset_class="FX",
+        tick_size=0.01,
+        lot_step=0.01,
+        min_lot=0.01,
+        max_lot=1_000_000.0,
+        max_notional_usd=1_000_000_000.0,
+    )
+)
 
 
 def proposal(*, side="long", entry=100.0, stop=95.0, target=110.0):
@@ -45,11 +60,15 @@ def context(**overrides):
         "now": NOW,
         "event_blackouts": (),
         "portfolio_returns": (-0.001, -0.0005, 0.0, 0.0005, 0.001),
+        "data_timestamp": NOW,
+        "heartbeat_timestamp": NOW,
+        "max_data_age_seconds": 300.0,
     }
     return RiskContext(**{**values, **overrides})
 
 
 def gate(**kwargs):
+    kwargs.setdefault("instrument_specs", TEST_INSTRUMENTS)
     return RiskGate(SECRET, **kwargs)
 
 
@@ -109,14 +128,14 @@ def test_hmac_approval_is_bound_to_secret_fields_and_expiry():
 
 
 @pytest.mark.parametrize(
-    ("side", "zone", "stop", "target", "worst_entry"),
+    ("side", "zone", "stop", "target", "approved_entry", "expected_units"),
     [
-        ("long", (100.0, 105.0), 95.0, 115.0, 100.0),
-        ("short", (95.0, 100.0), 105.0, 85.0, 100.0),
+        ("long", (100.0, 105.0), 95.0, 115.0, 102.5, 66.66),
+        ("short", (95.0, 100.0), 105.0, 85.0, 97.5, 66.66),
     ],
 )
-def test_position_size_uses_closest_possible_in_zone_stop_distance(
-    side, zone, stop, target, worst_entry
+def test_position_size_uses_signed_entry_price_for_stop_risk(
+    side, zone, stop, target, approved_entry, expected_units
 ):
     proposal_data = TradeProposal(
         side=side,
@@ -133,8 +152,8 @@ def test_position_size_uses_closest_possible_in_zone_stop_distance(
     )
 
     assert result.approved
-    assert result.units == pytest.approx((100_000 * 0.005) / abs(worst_entry - stop))
-    assert result.units * abs(worst_entry - stop) <= 100_000 * 0.005
+    assert result.units == pytest.approx(expected_units)
+    assert result.units * abs(approved_entry - stop) <= 100_000 * 0.005
     assert result.approval.entry_price == pytest.approx(sum(zone) / 2)
 
 
@@ -144,13 +163,17 @@ def test_property_position_sizing_never_exceeds_requested_risk():
 
     for index in range(100):
         equity = rng.uniform(10_000, 1_000_000)
-        stop_distance = rng.uniform(0.1, 25.0)
+        stop_distance = round(rng.uniform(0.1, 25.0), 2)
         contract_value = rng.uniform(0.1, 10.0)
         risk_pct = rng.uniform(0.0025, 0.005)
-        entry = rng.uniform(100, 500)
+        entry = round(rng.uniform(100, 500), 2)
         result = approve(
             risk_gate,
-            proposal_data=proposal(entry=entry, stop=entry - stop_distance, target=entry + 2 * stop_distance),
+            proposal_data=proposal(
+                entry=entry,
+                stop=round(entry - stop_distance, 2),
+                target=round(entry + 2 * stop_distance, 2),
+            ),
             context_data=context(equity=equity, peak_equity=equity, reference_price=entry),
             decision_id=f"property-{index}",
             risk_pct=risk_pct,
@@ -211,6 +234,28 @@ def test_gate_enforces_historical_var_and_expected_shortfall_limits():
     assert result.portfolio_es > 1_000
     assert "portfolio_var_limit_exceeded" in result.rejection_reasons
     assert "portfolio_es_limit_exceeded" in result.rejection_reasons
+
+
+def test_risk_gate_rejects_stale_market_data_and_heartbeat_reduce_only():
+    stale_data = approve(
+        context_data=context(data_timestamp=NOW - timedelta(seconds=301))
+    )
+    missing_heartbeat = approve(
+        context_data=context(heartbeat_timestamp=None)
+    )
+    stale_heartbeat = approve(
+        context_data=context(heartbeat_timestamp=NOW - timedelta(seconds=301))
+    )
+
+    assert not stale_data.approved
+    assert stale_data.mode is RiskMode.REDUCE_ONLY
+    assert stale_data.rejection_reasons == ("market_data_stale",)
+    assert not missing_heartbeat.approved
+    assert missing_heartbeat.mode is RiskMode.REDUCE_ONLY
+    assert "heartbeat_missing" in missing_heartbeat.rejection_reasons
+    assert not stale_heartbeat.approved
+    assert stale_heartbeat.mode is RiskMode.REDUCE_ONLY
+    assert "heartbeat_stale" in stale_heartbeat.rejection_reasons
 
 
 def test_drawdown_tier_reduces_size_but_maximum_drawdown_vetoes():
@@ -351,6 +396,7 @@ def test_oms_reconciles_partial_and_full_fills_from_broker_truth():
 
         partial = oms.reconcile_once()
         assert partial.positions_match is False
+        assert oms.reconciliation_halted
         assert oms.orders[0].state is OrderState.PARTIAL
         assert oms.positions[0].units == pytest.approx(order.units / 2)
 
@@ -360,6 +406,92 @@ def test_oms_reconciles_partial_and_full_fills_from_broker_truth():
         assert oms.orders[0].state is OrderState.FILLED
         assert oms.positions[0].units == pytest.approx(order.units)
         assert oms.reconcile_once().positions_match
+    finally:
+        oms.shutdown()
+
+
+def test_oms_latches_on_position_mismatch_and_requires_operator_reset():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="blocked-by-reconciliation").approval
+    assert approval is not None
+    try:
+        broker._positions["EXTERNAL"] = BrokerPosition("EXTERNAL", "long", 1.0)
+        result = oms.reconcile_once()
+
+        assert not result.positions_match
+        assert oms.reconciliation_halted
+        assert "position_snapshot_mismatch" in oms.reconciliation_halt_reason
+        with pytest.raises(ReconciliationHaltedError, match="reconciliation is halted"):
+            oms.submit(approval, now=NOW)
+        assert broker.place_order_calls == 0
+
+        oms.reset_reconciliation_halt(
+            operator="test-operator",
+            reason="verified broker position snapshot",
+        )
+        assert not oms.reconciliation_halted
+        assert oms.reconciliation_halt_reason is None
+        assert oms.last_reconciliation_reset == (
+            "test-operator",
+            "verified broker position snapshot",
+        )
+    finally:
+        oms.shutdown()
+
+
+def test_oms_latches_when_reconciliation_raises():
+    class FailingBroker(MockBroker):
+        def list_orders(self):
+            raise ConnectionError("broker unavailable")
+
+    oms = OrderManagementSystem(gate(), FailingBroker(), auto_reconcile=False)
+    try:
+        with pytest.raises(ConnectionError, match="broker unavailable"):
+            oms.reconcile_once()
+        assert oms.reconciliation_halted
+        assert "reconciliation_exception" in oms.reconciliation_halt_reason
+    finally:
+        oms.shutdown()
+
+
+def test_oms_latches_on_unknown_broker_order_state():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="unknown-state").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        broker._orders[order.order_id] = replace(
+            broker._orders[order.order_id],
+            state="UNKNOWN",
+        )
+
+        with pytest.raises(RuntimeError, match="Unknown broker order state"):
+            oms.reconcile_once()
+        assert oms.reconciliation_halted
+        assert "UNKNOWN" in oms.reconciliation_halt_reason
+    finally:
+        oms.shutdown()
+
+
+def test_oms_latches_when_a_known_order_disappears_from_broker_truth():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="missing-order").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        broker._orders.pop(order.order_id)
+
+        result = oms.reconcile_once()
+
+        assert not result.orders_match
+        assert "local_order_missing_at_broker" in result.divergences[0]
+        assert oms.reconciliation_halted
     finally:
         oms.shutdown()
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import random
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from typing import Any
@@ -18,6 +20,22 @@ from model.kronos import auto_regressive_inference, calc_time_stamps
 FEATURE_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
 PRICE_COLUMNS = ("open", "high", "low", "close")
 TIME_COLUMNS = ("minute", "hour", "weekday", "day", "month")
+
+
+def seed_generators(seed: int) -> None:
+    """Seed Python, NumPy and PyTorch generators for repeatable forecast paths."""
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2**32 - 1:
+        raise ValueError("seed must be an integer between 0 and 2**32 - 1")
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cuda.matmul.allow_tf32 = False
 
 
 class ConformalCalibrator:
@@ -318,6 +336,9 @@ class KronosForecaster:
         clip: float = 5.0,
         calibrator: ConformalCalibrator | None = None,
         health_monitor: ForecasterHealthMonitor | None = None,
+        seed: int = 42,
+        model_identifier: str | None = None,
+        tokenizer_identifier: str | None = None,
     ) -> None:
         if max_context < 1:
             raise ValueError("max_context must be positive")
@@ -331,9 +352,13 @@ class KronosForecaster:
         self.max_context = int(max_context)
         self.n_paths = int(n_paths)
         self.clip = float(clip)
+        self.seed = seed
+        self.model_identifier = model_identifier or type(model).__name__
+        self.tokenizer_identifier = tokenizer_identifier or type(tokenizer).__name__
         self.calibrator = calibrator
         self.health_monitor = health_monitor or ForecasterHealthMonitor()
 
+        seed_generators(self.seed)
         self.model.to(self.device)
         self.tokenizer.to(self.device)
         if hasattr(self.model, "eval"):
@@ -341,6 +366,11 @@ class KronosForecaster:
         if hasattr(self.tokenizer, "eval"):
             self.tokenizer.eval()
         self._model_fingerprint = self._fingerprint_model()
+
+    def set_seed(self, seed: int) -> None:
+        """Reset the global sampling generators for a replay run."""
+        seed_generators(seed)
+        self.seed = seed
 
     @property
     def model_fingerprint(self) -> str:
@@ -611,5 +641,6 @@ __all__ = [
     "ConformalCalibrator",
     "ForecasterHealthMonitor",
     "KronosForecaster",
+    "seed_generators",
     "summarize_paths",
 ]

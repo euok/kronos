@@ -60,6 +60,8 @@ Desktop.ini
 # Logs
 *.log
 logs/
+runs/
+/audit/
 
 # Environment
 .env

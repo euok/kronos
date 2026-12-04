@@ -11,14 +11,53 @@ from services.agents.macro_agent import MacroAgent
 from services.agents.trigger_agent import TradeProposal, TriggerDecision
 from services.audit.audit_service import AuditService
 from services.execution.oms import MockBroker, OrderManagementSystem, OrderState
+from services.instruments import InstrumentSpec, register_replay_instrument
 from services.replay.replay_runner import ReplayConfig, ReplayRunner, load_market_data
 from services.risk.risk_gate import RiskGate, RiskLimits
 
 
 SECRET = b"end-to-end-test-secret-with-at-least-32-bytes"
+REPLAY_INSTRUMENTS = register_replay_instrument(
+    InstrumentSpec(
+        symbol="TEST",
+        asset_class="FX",
+        tick_size=0.01,
+        lot_step=0.01,
+        min_lot=0.01,
+        max_lot=1_000_000.0,
+        max_notional_usd=1_000_000_000.0,
+    )
+)
+REPLAY_INSTRUMENTS = register_replay_instrument(
+    InstrumentSpec(
+        symbol="AAA",
+        asset_class="FX",
+        tick_size=0.01,
+        lot_step=0.01,
+        min_lot=0.01,
+        max_lot=1_000_000.0,
+        max_notional_usd=1_000_000_000.0,
+    ),
+    REPLAY_INSTRUMENTS,
+)
+REPLAY_INSTRUMENTS = register_replay_instrument(
+    InstrumentSpec(
+        symbol="BBB",
+        asset_class="FX",
+        tick_size=0.01,
+        lot_step=0.01,
+        min_lot=0.01,
+        max_lot=1_000_000.0,
+        max_notional_usd=1_000_000_000.0,
+    ),
+    REPLAY_INSTRUMENTS,
+)
 
 
 class MockForecaster:
+    model_identifier = "test-model-id"
+    tokenizer_identifier = "test-tokenizer-id"
+
     def forecast(self, *, bars_df, x_ts, y_ts, pred_len):
         assert len(bars_df) == len(x_ts)
         assert len(y_ts) == pred_len
@@ -28,7 +67,10 @@ class MockForecaster:
             "model_fingerprint": "test-model-fingerprint",
             "summary": {
                 "confidence_score": 0.9,
-                "path_summary": {"terminal_close_mean": entry + 1.0},
+                "path_summary": {
+                    "terminal_close_mean": entry + 1.0,
+                    "terminal_return_std": 0.001,
+                },
             },
         }
 
@@ -69,6 +111,7 @@ def market_data(rows=12):
 def make_runner(audit_path: Path):
     risk_gate = RiskGate(
         SECRET,
+        instrument_specs=REPLAY_INSTRUMENTS,
         limits=RiskLimits(
             min_risk_pct=0.001,
             max_risk_pct=0.01,
@@ -116,7 +159,7 @@ def make_runner(audit_path: Path):
 def test_end_to_end_replay_audits_each_component_and_reports_performance(tmp_path):
     runner, oms, broker, audit = make_runner(tmp_path / "replay.jsonl")
     try:
-        report = runner.run(market_data(), symbol="TEST")
+        report = runner.run(market_data(), symbol="TEST", seed=314)
 
         assert report["bars_processed"] == 8
         assert report["trades"] == report["approved_orders"] == 8
@@ -132,6 +175,35 @@ def test_end_to_end_replay_audits_each_component_and_reports_performance(tmp_pat
         ]
         components = {event.component for event in run_events}
         assert {"A1", "A2", "A3", "A4", "A5", "A6"} <= components
+        replay_started = next(
+            event for event in run_events
+            if event.component == "A6" and event.event_type == "replay_started"
+        )
+        assert replay_started.payload["seed"] == 314
+        assert replay_started.payload["model_identifier"] == "test-model-id"
+        assert replay_started.payload["tokenizer_identifier"] == "test-tokenizer-id"
+        exit_events = [
+            event
+            for event in run_events
+            if event.component == "A6"
+            and event.event_type == "exit_order_generated"
+        ]
+        allowed_exit_reasons = {
+            "STOP_LOSS",
+            "PARTIAL_1R",
+            "TRAILING_STOP",
+            "TIME_DECAY",
+            "TAKE_PROFIT",
+        }
+        assert exit_events
+        assert {
+            event.payload["reason"] for event in exit_events
+        } <= allowed_exit_reasons
+        assert any(
+            event.event_type == "trade_outcome"
+            and event.payload["exit_reason"] in allowed_exit_reasons
+            for event in run_events
+        )
         assert any(
             event.event_type == "risk_approval"
             and event.payload["approval"]["signature"]
@@ -160,6 +232,53 @@ def test_end_to_end_replay_audits_each_component_and_reports_performance(tmp_pat
         assert audit.verify_chain()
         assert broker.list_positions() == ()
         assert oms.positions == ()
+    finally:
+        oms.shutdown()
+
+
+def test_replay_stride_evaluates_only_matching_windows(tmp_path):
+    runner, oms, broker, audit = make_runner(tmp_path / "strided-replay.jsonl")
+    try:
+        report = runner.run(market_data(), symbol="TEST", stride=3)
+
+        assert report["bars_processed"] == 3
+        assert len(
+            [
+                event
+                for event in audit.events
+                if event.run_id == report["run_id"]
+                and event.event_type == "trigger_decision"
+            ]
+        ) == 3
+        assert broker.list_positions() == ()
+    finally:
+        oms.shutdown()
+
+
+def test_trigger_rejection_records_risk_gate_as_not_evaluated(tmp_path):
+    runner, oms, broker, audit = make_runner(tmp_path / "rejected-replay.jsonl")
+    runner.trigger_evaluator = lambda *args, **kwargs: TriggerDecision(
+        approved=False,
+        proposal=None,
+        rejection_reasons=("test_a3_rejection",),
+        kronos_edge=0.0,
+        round_trip_cost=0.0,
+        macro_adjusted_confidence=0.0,
+    )
+    try:
+        report = runner.run(market_data(), symbol="TEST")
+        a4_events = [
+            event
+            for event in audit.events
+            if event.run_id == report["run_id"] and event.component == "A4"
+        ]
+
+        assert [event.event_type for event in a4_events] == ["risk_not_evaluated"] * 8
+        assert all(
+            event.payload["a3_rejection_reasons"] == ["test_a3_rejection"]
+            for event in a4_events
+        )
+        assert broker.list_positions() == ()
     finally:
         oms.shutdown()
 

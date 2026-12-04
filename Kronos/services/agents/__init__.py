@@ -1,6 +1,15 @@
 """Macro context and deterministic market-structure agents."""
 
-from .macro_agent import MacroAgent, MacroAssessment
+from .macro_agent import (
+    MacroAgent,
+    MacroAssessment,
+    RegimeSnapshot,
+    VolatilityRegimeClassifier,
+    calculate_kaufman_efficiency_ratio,
+    calculate_normalized_entropy,
+    calculate_permutation_entropy,
+    calculate_regime_permission_multiplier,
+)
 from .trigger_agent import (
     FairValueGap,
     MarketStructureSetup,
@@ -8,27 +17,37 @@ from .trigger_agent import (
     SwingPoint,
     TradeProposal,
     TriggerDecision,
+    calibrate_horizon_risk_unit,
     detect_fair_value_gaps,
     detect_liquidity_sweeps,
     detect_order_blocks,
     detect_swing_points,
     evaluate_trade_setup,
     find_market_structure_setup,
+    quantize_trade_proposal,
 )
 
 __all__ = [
     "FairValueGap",
     "MacroAgent",
     "MacroAssessment",
+    "RegimeSnapshot",
     "MarketStructureSetup",
     "OrderBlock",
     "SwingPoint",
     "TradeProposal",
     "TriggerDecision",
+    "VolatilityRegimeClassifier",
+    "calibrate_horizon_risk_unit",
+    "calculate_kaufman_efficiency_ratio",
+    "calculate_normalized_entropy",
+    "calculate_permutation_entropy",
+    "calculate_regime_permission_multiplier",
     "detect_fair_value_gaps",
     "detect_liquidity_sweeps",
     "detect_order_blocks",
     "detect_swing_points",
     "evaluate_trade_setup",
     "find_market_structure_setup",
+    "quantize_trade_proposal",
 ]

@@ -1,0 +1,72 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    environment:
+      KRONOS_CONSOLE_AUTH_TOKEN: ${KRONOS_CONSOLE_AUTH_TOKEN:?Set KRONOS_CONSOLE_AUTH_TOKEN in .env}
+      KRONOS_RISK_HMAC_KEY: ${KRONOS_RISK_HMAC_KEY:?Set KRONOS_RISK_HMAC_KEY in .env}
+      KRONOS_CONSOLE_DOCKER_NETWORK: "1"
+      KRONOS_CONSOLE_PORT: "8000"
+      KRONOS_CONSOLE_UI_ORIGIN: "http://127.0.0.1:8080"
+      KRONOS_CONSOLE_AUDIT_PATH: "/app/audit/audit.jsonl"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - console_runs:/app/runs
+      - console_audit:/app/audit
+      - type: bind
+        source: ../data
+        target: /app/data
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - console_internal
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=2)"
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: ui
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - console_internal
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+networks:
+  console_internal:
+    internal: true
+
+volumes:
+  console_runs:
+  console_audit:
+

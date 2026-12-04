@@ -1,14 +1,28 @@
+import hmac
+import ipaddress
+if __name__ == "__main__":
+    raise SystemExit(
+        "The legacy Flask UI is deprecated and disabled. "
+        "Use console/README.md for the paper/replay operations console."
+    )
+
+import json
 import os
 import pandas as pd
 import numpy as np
-import json
 import plotly.graph_objects as go
 import plotly.utils
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, jsonify, render_template, render_template_string, request
 from flask_cors import CORS
 import sys
+import tempfile
+import time
 import warnings
 import datetime
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from pathlib import Path
+from urllib.parse import urlsplit
 warnings.filterwarnings('ignore')
 
 # Add project root directory to path
@@ -23,6 +37,26 @@ except ImportError:
 
 app = Flask(__name__)
 CORS(app)
+LOOPBACK_HOST = "127.0.0.1"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+app.config.update(
+    OPS_STATE_FILE=Path(
+        os.environ.get(
+            "KRONOS_PAPER_SOAK_STATE_FILE",
+            str(PROJECT_ROOT / "logs" / "paper_soak_state.json"),
+        )
+    ),
+    OPS_KILL_SWITCH_FILE=Path(
+        os.environ.get(
+            "KRONOS_KILL_SWITCH_FILE",
+            str(PROJECT_ROOT / "logs" / "KILL_SWITCH.flag"),
+        )
+    ),
+    OPS_OMS=None,
+    OPS_SUPERVISOR=None,
+    OPS_AUDIT_SERVICE=None,
+    OPS_RISK_GATE=None,
+)
 
 MODEL_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "kronos", "models")
 
@@ -699,12 +733,393 @@ def get_model_status():
             'message': 'Kronos model library not available, please install related dependencies'
         })
 
-if __name__ == '__main__':
-    print("Starting Kronos Web UI...")
-    print(f"Model availability: {MODEL_AVAILABLE}")
-    if MODEL_AVAILABLE:
-        print("Tip: You can load Kronos model through /api/load-model endpoint")
-    else:
-        print("Tip: Will use simulated data for demonstration")
-    
-    app.run(debug=True, host='0.0.0.0', port=7070)
+
+def configure_ops_runtime(
+    *,
+    oms=None,
+    supervisor=None,
+    audit_service=None,
+    risk_gate=None,
+    state_file=None,
+    kill_switch_file=None,
+):
+    """Attach live soak objects for in-process immediate operator controls."""
+    app.config["OPS_OMS"] = oms
+    app.config["OPS_SUPERVISOR"] = supervisor
+    app.config["OPS_AUDIT_SERVICE"] = audit_service
+    app.config["OPS_RISK_GATE"] = risk_gate
+    if state_file is not None:
+        app.config["OPS_STATE_FILE"] = Path(state_file)
+    if kill_switch_file is not None:
+        app.config["OPS_KILL_SWITCH_FILE"] = Path(kill_switch_file)
+
+
+def read_paper_soak_state(state_file=None):
+    """Read and validate one atomically published paper-soak state snapshot."""
+    path = Path(state_file or app.config["OPS_STATE_FILE"])
+    with path.open("r", encoding="utf-8") as state_stream:
+        state = json.load(state_stream)
+    if not isinstance(state, dict):
+        raise ValueError("Paper-soak telemetry must be a JSON object")
+    return state
+
+
+def _ops_jsonable(value):
+    if is_dataclass(value) and not isinstance(value, type):
+        return _ops_jsonable(asdict(value))
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {str(key): _ops_jsonable(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_ops_jsonable(item) for item in value]
+    if hasattr(value, "item") and callable(value.item):
+        return _ops_jsonable(value.item())
+    return value
+
+
+def _is_local_operator_request():
+    remote = request.remote_addr
+    if remote:
+        try:
+            if not ipaddress.ip_address(remote).is_loopback:
+                return False
+        except ValueError:
+            return False
+    host = urlsplit("//" + request.host).hostname
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    origin = request.headers.get("Origin")
+    if origin:
+        origin_host = urlsplit(origin).hostname
+        if origin_host not in {"127.0.0.1", "localhost", "::1"}:
+            return False
+    return True
+
+
+def _write_ops_kill_flag(path, operator):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "operator": operator,
+            "reason": "operator_kill_switch_file",
+            "requested_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=target.parent,
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            temp_file.write(payload + "\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, target)
+    except Exception:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Unable to remove temporary kill-switch file")
+        raise
+
+
+def _ops_snapshot():
+    telemetry = {}
+    telemetry_available = False
+    telemetry_error = None
+    try:
+        telemetry = read_paper_soak_state()
+        telemetry_available = True
+    except FileNotFoundError:
+        telemetry_error = "Paper-soak state file has not been created"
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        telemetry_error = f"{type(error).__name__}: {error}"
+
+    system_health = dict(telemetry.get("system_health", {}))
+    market_alpha = dict(telemetry.get("market_alpha", {}))
+    positions = telemetry.get("positions", [])
+    active_orders = telemetry.get("active_orders", [])
+    unknown_orders = telemetry.get("unknown_orders", [])
+    unknown_exposure = telemetry.get("unknown_exposure_units", {})
+    tca_metrics = telemetry.get("tca_metrics", {})
+    oms = app.config.get("OPS_OMS")
+    risk_gate = app.config.get("OPS_RISK_GATE")
+    supervisor = app.config.get("OPS_SUPERVISOR")
+    audit_service = app.config.get("OPS_AUDIT_SERVICE")
+    if oms is None and supervisor is not None:
+        oms = getattr(supervisor, "oms", None)
+    if risk_gate is None and supervisor is not None:
+        risk_gate = getattr(supervisor, "risk_gate", None)
+    if audit_service is None and supervisor is not None:
+        audit_service = getattr(supervisor, "audit_service", None)
+
+    if oms is not None:
+        system_health["reconciliation_halted"] = oms.reconciliation_halted
+        system_health["reconciliation_halt_reason"] = oms.reconciliation_halt_reason
+        system_health["kill_switch_active"] = oms.kill_switch_active
+        system_health["kill_switch_reason"] = oms.kill_switch_reason
+        positions = oms.positions
+        active_orders = [
+            order
+            for order in oms.orders
+            if order.state.value in {"Pending", "New", "Partial", "Unknown"}
+        ]
+        unknown_orders = [
+            order for order in oms.orders if order.state.value == "Unknown"
+        ]
+        unknown_exposure = oms.worst_case_exposure_units
+    if risk_gate is not None:
+        system_health["limits_digest"] = risk_gate.limits_digest
+    if audit_service is not None:
+        system_health["audit_chain_verified"] = audit_service.verify_chain()
+    if supervisor is not None:
+        watchdog = getattr(supervisor, "watchdog", None)
+        tracker = getattr(supervisor, "tca_tracker", None)
+        if tracker is not None:
+            tca_metrics = tracker.aggregate_metrics()
+        if watchdog is not None:
+            age = max(
+                0.0,
+                time.monotonic() - watchdog.last_heartbeat_monotonic,
+            )
+            system_health["watchdog"] = {
+                "status": (
+                    "fired"
+                    if watchdog.fired
+                    else "healthy"
+                    if age <= watchdog.timeout_seconds
+                    else "stale"
+                ),
+                "fired": watchdog.fired,
+                "heartbeat_age_seconds": age,
+                "timeout_seconds": watchdog.timeout_seconds,
+                "last_error": watchdog.last_error,
+            }
+
+    return _ops_jsonable({
+        "available": telemetry_available,
+        "telemetry_error": telemetry_error,
+        "updated_at": telemetry.get("updated_at"),
+        "cycle": telemetry.get("cycle"),
+        "status": telemetry.get("status", "unavailable"),
+        "broker": telemetry.get("broker"),
+        "symbols": telemetry.get("symbols", []),
+        "system_health": system_health,
+        "market_alpha": market_alpha,
+        "recent_signal_rejections": market_alpha.get(
+            "recent_signal_rejections",
+            [],
+        ),
+        "positions": positions,
+        "active_orders": active_orders,
+        "unknown_orders": unknown_orders,
+        "unknown_exposure_units": unknown_exposure,
+        "tca_metrics": tca_metrics,
+        "kill_switch_file_present": Path(
+            app.config["OPS_KILL_SWITCH_FILE"]
+        ).exists(),
+    })
+
+
+OPS_DASHBOARD_TEMPLATE = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kronos Operations</title>
+  <style>
+    body { font: 15px system-ui, sans-serif; margin: 2rem auto; max-width: 1000px; padding: 0 1rem; background: #101820; color: #eef3f6; }
+    section { border: 1px solid #40515e; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+    pre { overflow: auto; white-space: pre-wrap; }
+    button { padding: .6rem 1rem; margin: .4rem 0; cursor: pointer; }
+    .danger { background: #b42318; color: white; border: 0; }
+    input { margin: .25rem; padding: .45rem; }
+  </style>
+</head>
+<body>
+  <h1>Kronos Operations Dashboard</h1>
+  <p>Bound to loopback. Telemetry refreshes every two seconds.</p>
+  <section><h2>System health</h2><pre id="health">Loading...</pre></section>
+  <section><h2>Market &amp; alpha</h2><pre id="market">Loading...</pre></section>
+  <section><h2>Positions &amp; TCA</h2><pre id="positions">Loading...</pre></section>
+  <section>
+    <h2>Operator controls</h2>
+    <button class="danger" id="kill">Master Emergency Kill-Switch</button>
+    <form id="reset-form">
+      <label>Operator <input name="operator" required></label>
+      <label>Reason <input name="reason" required></label>
+      <label>Control token <input name="control_token" type="password" autocomplete="off"></label>
+      <button type="submit">Reset Reconciliation Halt</button>
+    </form>
+    <pre id="control-result"></pre>
+  </section>
+  <script>
+    async function refresh() {
+      const response = await fetch('/api/ops/health');
+      const state = await response.json();
+      document.getElementById('health').textContent =
+        JSON.stringify({available: state.available,
+          telemetry_error: state.telemetry_error, status: state.status,
+          updated_at: state.updated_at, system_health: state.system_health,
+          kill_switch_file_present: state.kill_switch_file_present}, null, 2);
+      document.getElementById('market').textContent =
+        JSON.stringify({market_alpha: state.market_alpha,
+          recent_signal_rejections: state.recent_signal_rejections}, null, 2);
+      document.getElementById('positions').textContent =
+        JSON.stringify({positions: state.positions,
+          unknown_orders: state.unknown_orders,
+          unknown_exposure_units: state.unknown_exposure_units,
+          tca_metrics: state.tca_metrics}, null, 2);
+    }
+    document.getElementById('kill').addEventListener('click', async () => {
+      const response = await fetch('/api/ops/kill-switch', {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({operator: 'webui'})});
+      document.getElementById('control-result').textContent =
+        JSON.stringify(await response.json(), null, 2);
+      await refresh();
+    });
+    document.getElementById('reset-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const values = Object.fromEntries(new FormData(event.target));
+      const controlToken = values.control_token;
+      delete values.control_token;
+      const headers = {'Content-Type': 'application/json'};
+      if (controlToken) headers['X-Kronos-Control-Token'] = controlToken;
+      const response = await fetch('/api/ops/reconciliation/reset', {method: 'POST',
+        headers: headers,
+        body: JSON.stringify(values)});
+      document.getElementById('control-result').textContent =
+        JSON.stringify(await response.json(), null, 2);
+      await refresh();
+    });
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/ops")
+def ops_dashboard():
+    return render_template_string(OPS_DASHBOARD_TEMPLATE)
+
+
+@app.get("/api/ops/health")
+def ops_health():
+    if not _is_local_operator_request():
+        return jsonify({"error": "Operations dashboard is loopback-only"}), 403
+    try:
+        return jsonify(_ops_snapshot())
+    except Exception as error:
+        app.logger.exception("Unable to read paper-soak operations telemetry")
+        return jsonify({"error": f"{type(error).__name__}: {error}"}), 503
+
+
+@app.post("/api/ops/kill-switch")
+def ops_kill_switch():
+    if not _is_local_operator_request():
+        return jsonify({"error": "Operations controls are loopback-only"}), 403
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+    operator = payload.get("operator", "webui")
+    if not isinstance(operator, str) or not operator.strip():
+        return jsonify({"error": "operator must be a non-empty string"}), 400
+    try:
+        supervisor = app.config.get("OPS_SUPERVISOR")
+        if supervisor is not None:
+            result = supervisor.request_kill_switch(operator=operator.strip())
+        else:
+            _write_ops_kill_flag(
+                app.config["OPS_KILL_SWITCH_FILE"],
+                operator.strip(),
+            )
+            oms = app.config.get("OPS_OMS")
+            if oms is not None:
+                oms.global_kill_switch(reason="operator_kill_switch_file")
+            audit_service = app.config.get("OPS_AUDIT_SERVICE")
+            if audit_service is not None:
+                audit_service.record(
+                    "A6",
+                    "paper_soak_kill_switch",
+                    {
+                        "reason": "operator_kill_switch_file",
+                        "operator": operator.strip(),
+                    },
+                    run_id="webui-control",
+                )
+            result = {
+                "kill_switch_file": str(app.config["OPS_KILL_SWITCH_FILE"]),
+                "kill_switch_active": bool(
+                    oms is not None and oms.kill_switch_active
+                ),
+                "dispatch": "immediate" if oms is not None else "next_supervisor_poll",
+            }
+        return jsonify({"success": True, **result})
+    except Exception as error:
+        app.logger.exception("Master emergency kill-switch action failed")
+        return jsonify({"error": f"{type(error).__name__}: {error}"}), 500
+
+
+@app.post("/api/ops/reconciliation/reset")
+def ops_reset_reconciliation():
+    if not _is_local_operator_request():
+        return jsonify({"error": "Operations controls are loopback-only"}), 403
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+    required_token = os.environ.get("KRONOS_OPS_CONTROL_TOKEN")
+    if required_token:
+        supplied_token = request.headers.get("X-Kronos-Control-Token", "")
+        if not hmac.compare_digest(supplied_token, required_token):
+            return jsonify({"error": "Valid operations control token required"}), 403
+    operator = payload.get("operator")
+    reason = payload.get("reason")
+    if not isinstance(operator, str) or not operator.strip():
+        return jsonify({"error": "operator must be a non-empty string"}), 400
+    if not isinstance(reason, str) or not reason.strip():
+        return jsonify({"error": "reason must be a non-empty string"}), 400
+    supervisor = app.config.get("OPS_SUPERVISOR")
+    oms = app.config.get("OPS_OMS") or getattr(supervisor, "oms", None)
+    if oms is None:
+        return jsonify({"error": "No in-process OMS is configured"}), 503
+    if not oms.reconciliation_halted:
+        return jsonify({"error": "No reconciliation halt is latched"}), 409
+    try:
+        oms.reset_reconciliation_halt(
+            operator=operator.strip(),
+            reason=reason.strip(),
+        )
+        return jsonify(
+            {
+                "success": True,
+                "reconciliation_halted": oms.reconciliation_halted,
+                "operator": operator.strip(),
+                "reason": reason.strip(),
+            }
+        )
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 409
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception as error:
+        app.logger.exception("Reconciliation halt reset failed")
+        return jsonify({"error": f"{type(error).__name__}: {error}"}), 500

@@ -1,9 +1,16 @@
 from datetime import datetime, timedelta, timezone
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from services.agents.macro_agent import MacroAgent, MacroAssessment
+from services.agents.macro_agent import (
+    MacroAgent,
+    MacroAssessment,
+    calculate_kaufman_efficiency_ratio,
+    calculate_normalized_entropy,
+    calculate_regime_permission_multiplier,
+)
 from services.agents.trigger_agent import (
     detect_fair_value_gaps,
     detect_liquidity_sweeps,
@@ -49,12 +56,20 @@ def structure_bars():
     )
 
 
-def trade_forecast(*, expected_close=120.0, entry=106.0):
+def trade_forecast(
+    *,
+    expected_close=120.0,
+    entry=106.0,
+    terminal_return_std=0.001,
+):
     return {
         "entry_price": entry,
         "summary": {
             "confidence_score": 0.8,
-            "path_summary": {"terminal_close_mean": expected_close},
+            "path_summary": {
+                "terminal_close_mean": expected_close,
+                "terminal_return_std": terminal_return_std,
+            },
         },
     }
 
@@ -119,6 +134,27 @@ def test_macro_agent_bounds_confidence_adjustments():
     assert agent.adjust_confidence(0.9, adjustment=0.2) == 1
     with pytest.raises(ValueError, match="exceeds"):
         agent.adjust_confidence(0.5, adjustment=0.3)
+
+
+def test_normalized_entropy_blocks_noisy_returns_and_efficiency_measures_direction():
+    rng = np.random.default_rng(42)
+    noisy_prices = 100 * np.exp(np.cumsum(rng.uniform(-0.02, 0.02, 301)))
+    entropy, blocked = calculate_normalized_entropy(noisy_prices)
+    trending_prices = [100.0 + index for index in range(31)]
+    ranging_prices = [100.0 + (index % 2) * 0.1 for index in range(31)]
+
+    assert entropy > 0.93
+    assert blocked
+    assert calculate_kaufman_efficiency_ratio(trending_prices) == pytest.approx(1.0)
+    assert calculate_kaufman_efficiency_ratio(ranging_prices) == pytest.approx(0.0)
+    assert calculate_regime_permission_multiplier(noisy_prices) == 0
+
+
+def test_regime_metrics_validate_windows_and_prices():
+    with pytest.raises(ValueError, match="positive integer"):
+        calculate_normalized_entropy([100, 101], n=0)
+    with pytest.raises(ValueError, match="at least two"):
+        calculate_kaufman_efficiency_ratio([100])
 
 
 def test_swing_points_detect_strict_local_highs_and_lows():
@@ -192,7 +228,7 @@ def test_market_structure_setup_combines_order_block_and_fvg():
             trade_forecast(expected_close=106.05),
             macro_assessment(),
             True,
-            "kronos_edge_not_above_two_times_round_trip_cost",
+            "net_edge_below_cost_hurdle",
         ),
         (
             trade_forecast(),
@@ -269,7 +305,7 @@ def test_trigger_agent_emits_proposal_only_when_all_gates_pass():
 
     assert decision.approved
     assert decision.kronos_edge == pytest.approx(14.0)
-    assert decision.round_trip_cost == pytest.approx(0.03)
+    assert decision.round_trip_cost == pytest.approx(0.04)
     assert decision.macro_adjusted_confidence == pytest.approx(0.6)
     assert decision.proposal is not None
     assert decision.proposal.side == "long"
@@ -283,9 +319,15 @@ def test_trigger_agent_emits_proposal_only_when_all_gates_pass():
     }
 
 
-def test_trigger_agent_uses_strict_greater_than_two_times_cost():
+def test_trigger_agent_requires_alpha_above_cost_plus_forecast_uncertainty():
+    regime_multiplier = calculate_regime_permission_multiplier(
+        structure_bars()["close"]
+    )
     decision = evaluate_trade_setup(
-        trade_forecast(expected_close=106.06),
+        trade_forecast(
+            expected_close=106.0 + 0.04 / regime_multiplier,
+            terminal_return_std=0.0,
+        ),
         macro_assessment(),
         structure_bars(),
         spread=0.01,
@@ -296,9 +338,78 @@ def test_trigger_agent_uses_strict_greater_than_two_times_cost():
         structure_options={"left_bars": 1, "right_bars": 1, "order_block_lookback": 2},
     )
 
-    assert decision.kronos_edge == pytest.approx(2 * decision.round_trip_cost)
+    assert decision.kronos_edge * regime_multiplier == pytest.approx(
+        decision.round_trip_cost
+    )
     assert not decision.approved
-    assert "kronos_edge_not_above_two_times_round_trip_cost" in decision.rejection_reasons
+    assert "net_edge_below_cost_hurdle" in decision.rejection_reasons
+
+
+def test_trigger_agent_includes_forecast_uncertainty_in_net_edge_threshold():
+    regime_multiplier = calculate_regime_permission_multiplier(
+        structure_bars()["close"]
+    )
+    decision = evaluate_trade_setup(
+        trade_forecast(
+            expected_close=106.0 + 0.5 / regime_multiplier,
+            terminal_return_std=0.01,
+        ),
+        macro_assessment(),
+        structure_bars(),
+        spread=0.01,
+        commission=0.01,
+        slippage=0.01,
+        market_spread_normal=True,
+        max_spread=0.05,
+        structure_options={"left_bars": 1, "right_bars": 1, "order_block_lookback": 2},
+    )
+
+    assert decision.kronos_edge * regime_multiplier > decision.round_trip_cost
+    assert not decision.approved
+    assert "net_edge_below_cost_hurdle" in decision.rejection_reasons
+
+
+def test_trigger_agent_blocks_high_entropy_and_low_efficiency_regimes():
+    rng = np.random.default_rng(7)
+    noisy_close = 100 * np.exp(np.cumsum(rng.uniform(-0.02, 0.02, 301)))
+
+    def bars_for(close):
+        open_price = np.concatenate(([close[0]], close[:-1]))
+        return pd.DataFrame(
+            {
+                "open": open_price,
+                "high": np.maximum(open_price, close) * 1.002,
+                "low": np.minimum(open_price, close) * 0.998,
+                "close": close,
+            }
+        )
+
+    high_entropy = evaluate_trade_setup(
+        trade_forecast(),
+        macro_assessment(),
+        bars_for(noisy_close),
+        spread=0.01,
+        commission=0.01,
+        slippage=0.01,
+        market_spread_normal=True,
+        max_spread=0.05,
+    )
+    low_efficiency_close = 100.0 + np.tile([0.0, 0.1], 151)
+    low_efficiency = evaluate_trade_setup(
+        trade_forecast(),
+        macro_assessment(),
+        bars_for(low_efficiency_close),
+        spread=0.01,
+        commission=0.01,
+        slippage=0.01,
+        market_spread_normal=True,
+        max_spread=0.05,
+    )
+
+    assert "regime_blocked_high_entropy" in high_entropy.rejection_reasons
+    assert not high_entropy.approved
+    assert "low_market_efficiency" in low_efficiency.rejection_reasons
+    assert not low_efficiency.approved
 
 
 def test_short_setup_and_direction_must_align():

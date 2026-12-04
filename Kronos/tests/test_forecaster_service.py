@@ -2,12 +2,14 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+import random
 
 from services import forecaster_service
 from services.forecaster_service import (
     ConformalCalibrator,
     ForecasterHealthMonitor,
     KronosForecaster,
+    seed_generators,
     summarize_paths,
 )
 
@@ -152,6 +154,16 @@ def test_health_monitor_tracks_rolling_coverage_and_hit_rate():
         "rolling_coverage": 0.5,
         "rolling_hit_rate": 1.0,
     }
+
+
+def test_seed_generators_repeat_python_numpy_and_torch_sequences():
+    seed_generators(42)
+    first = (random.random(), np.random.random(), torch.rand(1).item())
+
+    seed_generators(42)
+    second = (random.random(), np.random.random(), torch.rand(1).item())
+
+    assert second == first
 
 
 def test_forecast_runs_independent_single_path_samples(monkeypatch):

@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
-from .macro_agent import MacroAssessment
+from .macro_agent import (
+    ENTROPY_BLOCK_THRESHOLD,
+    MacroAssessment,
+    calculate_kaufman_efficiency_ratio,
+    calculate_permutation_entropy,
+    calculate_regime_permission_multiplier,
+)
+from services.instruments import InstrumentSpec, quantize_price
 
 
 Side = Literal["long", "short"]
@@ -82,6 +89,140 @@ class TriggerDecision:
     kronos_edge: float
     round_trip_cost: float
     macro_adjusted_confidence: float
+    normalized_entropy: float = 0.0
+    efficiency_ratio: float = 1.0
+    regime_multiplier: float = 1.0
+    sigma_alpha: float = 0.0
+    net_alpha: float = 0.0
+    net_edge_threshold: float = 0.0
+    permutation_entropy: float = 0.0
+    regime_label: str = "ELEVATED"
+    risk_unit: float = 0.0
+
+
+def quantize_trade_proposal(
+    proposal: TradeProposal,
+    spec: InstrumentSpec,
+    *,
+    minimum_risk_reward: float = 0.0,
+) -> TradeProposal:
+    """Quantize entry and protective levels, preserving valid trade geometry."""
+    if not isinstance(proposal, TradeProposal):
+        raise TypeError("proposal must be a TradeProposal")
+    if not isinstance(spec, InstrumentSpec):
+        raise TypeError("spec must be an InstrumentSpec")
+    if proposal.side not in ("long", "short"):
+        raise ValueError("Proposal side must be 'long' or 'short'")
+    if not math.isfinite(minimum_risk_reward) or minimum_risk_reward < 0:
+        raise ValueError("minimum_risk_reward must be finite and non-negative")
+
+    entry_side = "buy" if proposal.side == "long" else "sell"
+    exit_side = "sell" if proposal.side == "long" else "buy"
+    entry_zone = tuple(
+        sorted(quantize_price(price, spec, entry_side) for price in proposal.entry_zone)
+    )
+    stop = quantize_price(proposal.invalidation_level, spec, exit_side)
+    target = quantize_price(proposal.target_level, spec, exit_side)
+    entry_reference = sum(entry_zone) / 2
+    risk = (
+        entry_reference - stop
+        if proposal.side == "long"
+        else stop - entry_reference
+    )
+    reward = (
+        target - entry_reference
+        if proposal.side == "long"
+        else entry_reference - target
+    )
+    if risk <= 0 or reward <= 0:
+        raise ValueError("tick_quantization_invalidates_trade_geometry")
+    risk_reward = reward / risk
+    if risk_reward < minimum_risk_reward:
+        raise ValueError("quantized_risk_reward_below_minimum")
+    return replace(
+        proposal,
+        entry_zone=entry_zone,
+        invalidation_level=stop,
+        target_level=target,
+        risk_reward_ratio=risk_reward,
+    )
+
+
+def calibrate_horizon_risk_unit(
+    bars: pd.DataFrame,
+    *,
+    side: Side,
+    entry_price: float,
+    structural_stop: float,
+    pred_len: int,
+    instrument_spec: InstrumentSpec | None = None,
+) -> tuple[float, float]:
+    """Scale stop risk by horizon volatility, capped by local structure."""
+    if isinstance(pred_len, bool) or not isinstance(pred_len, int) or pred_len < 1:
+        raise ValueError("pred_len must be a positive integer")
+    if side not in ("long", "short"):
+        raise ValueError("side must be 'long' or 'short'")
+    if (
+        not math.isfinite(entry_price)
+        or not math.isfinite(structural_stop)
+        or entry_price <= 0
+        or structural_stop <= 0
+    ):
+        raise ValueError("entry_price and structural_stop must be finite and positive")
+    close = _validated_bars(bars)["close"].to_numpy(dtype=float)
+    log_returns = np.diff(np.log(close))
+    sigma_bar = (
+        float(np.std(log_returns, ddof=1))
+        if log_returns.size > 1
+        else 0.0
+    )
+    if not math.isfinite(sigma_bar):
+        raise ValueError("Filtered bar volatility must be finite")
+    structural_risk = (
+        entry_price - structural_stop
+        if side == "long"
+        else structural_stop - entry_price
+    )
+    if structural_risk <= 0:
+        raise ValueError("Structural stop must be beyond entry in the loss direction")
+    horizon_risk = entry_price * sigma_bar * math.sqrt(pred_len)
+    if instrument_spec is None:
+        if horizon_risk <= 0:
+            return structural_stop, structural_risk
+        risk_unit = min(horizon_risk, structural_risk)
+        stop = entry_price - risk_unit if side == "long" else entry_price + risk_unit
+        return stop, risk_unit
+
+    if not isinstance(instrument_spec, InstrumentSpec):
+        raise TypeError("instrument_spec must be an InstrumentSpec")
+    tick = float(instrument_spec.tick_size)
+    risk_unit = min(max(horizon_risk, tick), structural_risk)
+    exit_side = "sell" if side == "long" else "buy"
+    structure_rounding_side = "buy" if side == "long" else "sell"
+    raw_stop = (
+        entry_price - risk_unit
+        if side == "long"
+        else entry_price + risk_unit
+    )
+    quantized_stop = quantize_price(raw_stop, instrument_spec, exit_side)
+    structure_bound = quantize_price(
+        structural_stop,
+        instrument_spec,
+        structure_rounding_side,
+    )
+    stop = (
+        max(quantized_stop, structure_bound)
+        if side == "long"
+        else min(quantized_stop, structure_bound)
+    )
+    risk_unit = (
+        entry_price - stop
+        if side == "long"
+        else stop - entry_price
+    )
+    if risk_unit <= 0 or risk_unit > structural_risk + tick * 1e-9:
+        raise ValueError("Tick quantization cannot preserve structural risk bounds")
+    return stop, risk_unit
 
 
 def _validated_bars(bars: pd.DataFrame) -> pd.DataFrame:
@@ -423,22 +564,55 @@ def evaluate_trade_setup(
     max_spread: float,
     minimum_risk_reward: float = 1.5,
     structure_options: dict[str, Any] | None = None,
+    alpha_uncertainty_multiplier: float = 1.0,
+    minimum_efficiency_ratio: float = 0.1,
+    market_impact: float | None = None,
+    instrument_spec: InstrumentSpec | None = None,
+    pred_len: int = 1,
 ) -> TriggerDecision:
-    """Apply cost, structure, macro-blackout, and spread gates to a forecast."""
-    costs = {"spread": spread, "commission": commission, "slippage": slippage}
+    """Apply regime, net-edge, structure, macro, and spread gates."""
+    impact = 0.0 if market_impact is None else market_impact
+    costs = {
+        "spread": spread,
+        "commission": commission,
+        "slippage": slippage,
+        "market_impact": impact,
+    }
     for name, value in costs.items():
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be finite and non-negative")
+    if (
+        not math.isfinite(alpha_uncertainty_multiplier)
+        or alpha_uncertainty_multiplier < 0
+    ):
+        raise ValueError("alpha_uncertainty_multiplier must be finite and non-negative")
+    if (
+        not math.isfinite(minimum_efficiency_ratio)
+        or not 0 <= minimum_efficiency_ratio <= 1
+    ):
+        raise ValueError("minimum_efficiency_ratio must be in [0, 1]")
     if not math.isfinite(max_spread) or max_spread < 0:
         raise ValueError("max_spread must be finite and non-negative")
     if not isinstance(market_spread_normal, bool):
         raise ValueError("market_spread_normal must be a boolean")
     if not isinstance(macro, MacroAssessment):
         raise TypeError("macro must be a MacroAssessment")
+    if isinstance(pred_len, bool) or not isinstance(pred_len, int) or pred_len < 1:
+        raise ValueError("pred_len must be a positive integer")
 
     side, edge, entry = _forecast_edge(forecast)
-    round_trip_cost = spread + commission + slippage
-    edge_threshold = 2 * round_trip_cost
+    try:
+        summary = forecast["summary"]
+        path_summary = summary["path_summary"]
+        terminal_return_std = float(path_summary["terminal_return_std"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            "forecast requires summary.path_summary.terminal_return_std"
+        ) from error
+    if not math.isfinite(terminal_return_std) or terminal_return_std < 0:
+        raise ValueError("Forecast terminal_return_std must be finite and non-negative")
+    forecast_std = terminal_return_std * entry
+    sigma_alpha = forecast_std
     forecast_confidence = forecast.get("summary", {}).get("confidence_score", 0.0)
     try:
         forecast_confidence = float(forecast_confidence)
@@ -453,11 +627,50 @@ def evaluate_trade_setup(
         minimum_risk_reward=minimum_risk_reward,
         **(structure_options or {}),
     )
+    close_prices = _validated_bars(bars)["close"].to_numpy(dtype=float)
+    permutation_entropy = (
+        macro.permutation_entropy
+        if macro.permutation_entropy is not None
+        else calculate_permutation_entropy(np.diff(np.log(close_prices)))
+    )
+    if not math.isfinite(permutation_entropy) or not 0 <= permutation_entropy <= 1:
+        raise ValueError("macro permutation_entropy must be in [0, 1]")
+    efficiency_ratio = calculate_kaufman_efficiency_ratio(bars["close"])
+    if macro.permutation_entropy is None:
+        regime_multiplier = calculate_regime_permission_multiplier(bars["close"])
+        regime_label = (
+            "STRESSED"
+            if regime_multiplier == 0
+            else "CALM"
+            if regime_multiplier >= 0.75
+            else "ELEVATED"
+        )
+    else:
+        regime_multiplier = macro.regime_permission_multiplier
+        regime_label = macro.regime_label
+    if not math.isfinite(regime_multiplier) or not 0 <= regime_multiplier <= 1:
+        raise ValueError("regime_permission_multiplier must be in [0, 1]")
+    if regime_label not in {"CALM", "ELEVATED", "STRESSED"}:
+        raise ValueError("regime_label must be CALM, ELEVATED, or STRESSED")
+    net_alpha = edge * regime_multiplier
+    estimated_slippage = slippage + impact
+    round_trip_fees = 2 * commission
+    round_trip_cost = spread + estimated_slippage + round_trip_fees
+    edge_threshold = (
+        spread
+        + estimated_slippage
+        + round_trip_fees
+        + alpha_uncertainty_multiplier * forecast_std
+    )
     reasons = []
-    if edge <= edge_threshold or math.isclose(
-        edge, edge_threshold, rel_tol=1e-12, abs_tol=1e-12
-    ):
-        reasons.append("kronos_edge_not_above_two_times_round_trip_cost")
+    if permutation_entropy > ENTROPY_BLOCK_THRESHOLD:
+        reasons.append("regime_blocked_high_entropy")
+    if regime_label == "STRESSED" or regime_multiplier <= 0:
+        reasons.append("regime_stressed_halt")
+    if efficiency_ratio < minimum_efficiency_ratio:
+        reasons.append("low_market_efficiency")
+    if net_alpha <= edge_threshold:
+        reasons.append("net_edge_below_cost_hurdle")
     if setup is None or setup.side != side:
         reasons.append("no_valid_same_direction_market_structure_setup")
     if macro.blackout_active:
@@ -472,19 +685,41 @@ def evaluate_trade_setup(
             kronos_edge=edge,
             round_trip_cost=round_trip_cost,
             macro_adjusted_confidence=combined_confidence,
+            normalized_entropy=permutation_entropy,
+            efficiency_ratio=efficiency_ratio,
+            regime_multiplier=regime_multiplier,
+            sigma_alpha=sigma_alpha,
+            net_alpha=net_alpha,
+            net_edge_threshold=edge_threshold,
+            permutation_entropy=permutation_entropy,
+            regime_label=regime_label,
         )
 
     entry_zone = setup.entry_zone
-    entry_reference = min(max(entry, entry_zone[0]), entry_zone[1])
+    if instrument_spec is not None:
+        entry_side = "buy" if side == "long" else "sell"
+        entry_zone = tuple(
+            sorted(
+                quantize_price(price, instrument_spec, entry_side)
+                for price in entry_zone
+            )
+        )
+        sizing_entry = quantize_price(
+            sum(entry_zone) / 2,
+            instrument_spec,
+            side,
+        )
+    else:
+        sizing_entry = sum(entry_zone) / 2
     risk = (
-        entry_reference - setup.invalidation_level
+        sizing_entry - setup.invalidation_level
         if side == "long"
-        else setup.invalidation_level - entry_reference
+        else setup.invalidation_level - sizing_entry
     )
     reward = (
-        setup.target_level - entry_reference
+        setup.target_level - sizing_entry
         if side == "long"
-        else entry_reference - setup.target_level
+        else sizing_entry - setup.target_level
     )
     if risk <= 0 or reward <= 0:
         return TriggerDecision(
@@ -494,9 +729,16 @@ def evaluate_trade_setup(
             kronos_edge=edge,
             round_trip_cost=round_trip_cost,
             macro_adjusted_confidence=combined_confidence,
+            normalized_entropy=permutation_entropy,
+            efficiency_ratio=efficiency_ratio,
+            regime_multiplier=regime_multiplier,
+            sigma_alpha=sigma_alpha,
+            net_alpha=net_alpha,
+            net_edge_threshold=edge_threshold,
+            permutation_entropy=permutation_entropy,
+            regime_label=regime_label,
         )
-    risk_reward = reward / risk
-    if risk_reward < minimum_risk_reward:
+    if reward / risk < minimum_risk_reward:
         return TriggerDecision(
             approved=False,
             proposal=None,
@@ -504,15 +746,78 @@ def evaluate_trade_setup(
             kronos_edge=edge,
             round_trip_cost=round_trip_cost,
             macro_adjusted_confidence=combined_confidence,
+            normalized_entropy=permutation_entropy,
+            efficiency_ratio=efficiency_ratio,
+            regime_multiplier=regime_multiplier,
+            sigma_alpha=sigma_alpha,
+            net_alpha=net_alpha,
+            net_edge_threshold=edge_threshold,
+            permutation_entropy=permutation_entropy,
+            regime_label=regime_label,
         )
 
+    try:
+        calibrated_stop, risk_unit = calibrate_horizon_risk_unit(
+            bars,
+            side=side,
+            entry_price=sizing_entry,
+            structural_stop=setup.invalidation_level,
+            pred_len=pred_len,
+            instrument_spec=instrument_spec,
+        )
+    except ValueError as error:
+        return TriggerDecision(
+            approved=False,
+            proposal=None,
+            rejection_reasons=(f"horizon_risk_calibration_failed:{error}",),
+            kronos_edge=edge,
+            round_trip_cost=round_trip_cost,
+            macro_adjusted_confidence=combined_confidence,
+            normalized_entropy=permutation_entropy,
+            efficiency_ratio=efficiency_ratio,
+            regime_multiplier=regime_multiplier,
+            sigma_alpha=sigma_alpha,
+            net_alpha=net_alpha,
+            net_edge_threshold=edge_threshold,
+            permutation_entropy=permutation_entropy,
+            regime_label=regime_label,
+        )
     proposal = TradeProposal(
         side=side,
         entry_zone=entry_zone,
-        invalidation_level=setup.invalidation_level,
+        invalidation_level=calibrated_stop,
         target_level=setup.target_level,
-        risk_reward_ratio=float(risk_reward),
+        risk_reward_ratio=reward / risk_unit,
     )
+    if instrument_spec is not None:
+        try:
+            proposal = quantize_trade_proposal(
+                proposal,
+                instrument_spec,
+                minimum_risk_reward=minimum_risk_reward,
+            )
+        except ValueError as error:
+            return TriggerDecision(
+                approved=False,
+                proposal=None,
+                rejection_reasons=(str(error),),
+                kronos_edge=edge,
+                round_trip_cost=round_trip_cost,
+                macro_adjusted_confidence=combined_confidence,
+                normalized_entropy=permutation_entropy,
+                efficiency_ratio=efficiency_ratio,
+                regime_multiplier=regime_multiplier,
+                sigma_alpha=sigma_alpha,
+                net_alpha=net_alpha,
+                net_edge_threshold=edge_threshold,
+                permutation_entropy=permutation_entropy,
+                regime_label=regime_label,
+            )
+        risk_unit = (
+            sizing_entry - proposal.invalidation_level
+            if side == "long"
+            else proposal.invalidation_level - sizing_entry
+        )
     return TriggerDecision(
         approved=True,
         proposal=proposal,
@@ -520,6 +825,15 @@ def evaluate_trade_setup(
         kronos_edge=edge,
         round_trip_cost=round_trip_cost,
         macro_adjusted_confidence=combined_confidence,
+        normalized_entropy=permutation_entropy,
+        efficiency_ratio=efficiency_ratio,
+        regime_multiplier=regime_multiplier,
+        sigma_alpha=sigma_alpha,
+        net_alpha=net_alpha,
+        net_edge_threshold=edge_threshold,
+        permutation_entropy=permutation_entropy,
+        regime_label=regime_label,
+        risk_unit=risk_unit,
     )
 
 
@@ -531,10 +845,12 @@ __all__ = [
     "SwingPoint",
     "TradeProposal",
     "TriggerDecision",
+    "calibrate_horizon_risk_unit",
     "detect_fair_value_gaps",
     "detect_liquidity_sweeps",
     "detect_order_blocks",
     "detect_swing_points",
     "evaluate_trade_setup",
     "find_market_structure_setup",
+    "quantize_trade_proposal",
 ]

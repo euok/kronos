@@ -11,9 +11,10 @@ the instrument and broker being tested.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import json
 import os
 from pathlib import Path
-import secrets
 import sys
 import time
 from typing import Sequence
@@ -40,7 +41,7 @@ from services.risk.risk_gate import RiskGate, RiskLimits
 INITIAL_EQUITY = 100_000.0
 SPREAD_BPS = 1.0
 DEFAULT_COMMISSION_PER_UNIT = 0.005
-SYNTHETIC_SAMPLE_ROWS = 520
+SYNTHETIC_SAMPLE_ROWS = 2_000
 
 
 def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -59,7 +60,11 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=PROJECT_ROOT / "audit_replay_run.jsonl",
         help="Append-only JSONL audit log path",
     )
-    parser.add_argument("--symbol", default=None, help="Instrument symbol")
+    parser.add_argument(
+        "--symbol",
+        default=None,
+        help="Approved T+0 instrument symbol from the active risk registry",
+    )
     parser.add_argument("--device", default="cpu", help="Torch device (cpu, cuda, ...)")
     parser.add_argument(
         "--model",
@@ -74,6 +79,35 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lookback", type=int, default=400)
     parser.add_argument("--pred-len", type=int, default=120)
     parser.add_argument("--n-paths", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=42, help="Replay RNG seed")
+    parser.add_argument(
+        "--max-data-age-seconds",
+        type=float,
+        default=86_400.0,
+        help="Maximum age of market data and heartbeat timestamps",
+    )
+    parser.add_argument(
+        "--bars",
+        type=int,
+        default=SYNTHETIC_SAMPLE_ROWS,
+        help="Synthetic dataset length when generating input data (default: 2000)",
+    )
+    parser.add_argument(
+        "--step",
+        type=int,
+        default=5,
+        help="Replay stride in bars between evaluated windows (default: 5)",
+    )
+    parser.add_argument(
+        "--regenerate",
+        action="store_true",
+        help="Regenerate synthetic input data even when --data already exists",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print resolved input-window and per-run A3 gate diagnostics",
+    )
     parser.add_argument("--spread-bps", type=float, default=SPREAD_BPS)
     parser.add_argument(
         "--commission-per-unit",
@@ -98,12 +132,10 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _load_risk_secret(environment_variable: str) -> bytes:
     secret = os.environ.get(environment_variable)
     if secret is None:
-        secret_bytes = secrets.token_bytes(32)
-        print(
-            f"{environment_variable} is unset; using a temporary process-local "
-            "HMAC key for this paper replay only."
+        raise ValueError(
+            f"{environment_variable} is required; set it to a secret of at least "
+            "32 bytes before starting replay."
         )
-        return secret_bytes
     secret_bytes = secret.encode("utf-8")
     if len(secret_bytes) < 32:
         raise ValueError(f"{environment_variable} must contain at least 32 bytes")
@@ -111,19 +143,52 @@ def _load_risk_secret(environment_variable: str) -> bytes:
 
 
 def generate_synthetic_csv(path: Path, *, rows: int = SYNTHETIC_SAMPLE_ROWS) -> Path:
-    """Write deterministic, valid OHLCV bars when no input CSV is available."""
+    """Write deterministic OHLCV data with distinct market regimes."""
     if rows < 2:
         raise ValueError("Synthetic sample must contain at least two rows")
     path.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(20261107)
     timestamps = pd.date_range("2020-01-02", periods=rows, freq="D")
-    returns = rng.normal(loc=0.0002, scale=0.012, size=rows)
+    phase_edges = np.asarray([0.35, 0.60, 0.80, 1.0]) * rows
+    up_end, range_end, pullback_end, _ = phase_edges.astype(int)
+    returns = np.empty(rows)
+    returns[:up_end] = rng.normal(0.0007, 0.004, up_end)
+    range_size = range_end - up_end
+    returns[up_end:range_end] = (
+        rng.normal(0.0, 0.0025, range_size)
+        + 0.003 * np.sin(np.arange(range_size) * 2 * np.pi / 24)
+    )
+    pullback_size = pullback_end - range_end
+    returns[range_end:pullback_end] = rng.normal(
+        -0.0014, 0.010, pullback_size
+    )
+    returns[pullback_end:] = rng.normal(
+        0.0008, 0.005, rows - pullback_end
+    )
+
     close = 100.0 * np.exp(np.cumsum(returns))
-    open_price = np.concatenate(([100.0], close[:-1]))
-    wick = rng.uniform(0.001, 0.012, size=rows)
-    high = np.maximum(open_price, close) * (1 + wick)
-    low = np.minimum(open_price, close) * (1 - wick)
-    volume = rng.integers(10_000, 250_000, size=rows)
+    regime_volatility = np.empty(rows)
+    regime_volatility[:up_end] = 0.006
+    regime_volatility[up_end:range_end] = 0.004
+    regime_volatility[range_end:pullback_end] = 0.020
+    regime_volatility[pullback_end:] = 0.009
+    gap = rng.normal(0.0, regime_volatility * 0.12, rows)
+    open_price = np.concatenate(([100.0], close[:-1])) * np.exp(gap)
+    wick_scale = rng.uniform(0.15, 0.75, size=(2, rows))
+    upper_wick = np.maximum(open_price, close) * regime_volatility * wick_scale[0]
+    lower_wick = np.minimum(open_price, close) * regime_volatility * wick_scale[1]
+    high = np.maximum(open_price, close) + upper_wick
+    low = np.minimum(open_price, close) - lower_wick
+    low = np.maximum(low, np.finfo(float).tiny)
+    volume_multiplier = np.ones(rows)
+    volume_multiplier[range_end:pullback_end] = 2.2
+    volume_multiplier[pullback_end:] = 1.3
+    volume = (
+        80_000
+        * volume_multiplier
+        * (1 + np.minimum(np.abs(returns) / 0.02, 2.0))
+        * rng.lognormal(mean=0.0, sigma=0.35, size=rows)
+    ).astype(np.int64)
     pd.DataFrame(
         {
             "timestamp": timestamps,
@@ -136,6 +201,96 @@ def generate_synthetic_csv(path: Path, *, rows: int = SYNTHETIC_SAMPLE_ROWS) -> 
     ).to_csv(path, index=False)
     print(f"Generated {rows} deterministic synthetic OHLCV bars at {path}")
     return path
+
+
+def _replay_diagnostics(
+    audit_path: Path, run_id: str
+) -> tuple[int, Counter[str], int, int]:
+    """Summarize A3/A4 decisions and completed trades for one replay run."""
+    rejection_reasons: Counter[str] = Counter()
+    setups_proposed = 0
+    risk_vetoes = 0
+    executed_trades = 0
+    with audit_path.open(encoding="utf-8") as audit_file:
+        for line_number, line in enumerate(audit_file, start=1):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid audit JSON on line {line_number}: {error}"
+                ) from error
+            if event.get("run_id") != run_id:
+                continue
+            payload = event.get("payload")
+            if payload is None and isinstance(event.get("payload_json"), str):
+                payload = json.loads(event["payload_json"])
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"Audit payload on line {line_number} must be a JSON object"
+                )
+            if event.get("component") == "A3" and event.get(
+                "event_type"
+            ) == "trigger_decision":
+                setups_proposed += int(payload.get("proposal") is not None)
+                rejection_reasons.update(payload.get("rejection_reasons", ()))
+            elif event.get("component") == "A4" and event.get(
+                "event_type"
+            ) == "risk_veto":
+                risk_vetoes += 1
+            elif event.get("event_type") == "trade_outcome":
+                executed_trades += 1
+    return setups_proposed, rejection_reasons, risk_vetoes, executed_trades
+
+
+def _read_a3_debug_events(audit_path: Path, run_id: str) -> list[dict[str, object]]:
+    events = []
+    with audit_path.open(encoding="utf-8") as audit_file:
+        for line_number, line in enumerate(audit_file, start=1):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid audit JSON on line {line_number}: {error}"
+                ) from error
+            if (
+                event.get("run_id") != run_id
+                or event.get("component") != "A3"
+                or event.get("event_type") != "trigger_decision"
+            ):
+                continue
+            payload = event.get("payload")
+            if payload is None and isinstance(event.get("payload_json"), str):
+                payload = json.loads(event["payload_json"])
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"Audit payload on line {line_number} must be a JSON object"
+                )
+            events.append(
+                {
+                    "decision_id": event.get("decision_id"),
+                    "approved": payload.get("approved"),
+                    "rejection_reasons": payload.get("rejection_reasons", []),
+                    "kronos_edge": payload.get("kronos_edge"),
+                    "round_trip_cost": payload.get("round_trip_cost"),
+                    "normalized_entropy": payload.get("normalized_entropy"),
+                    "efficiency_ratio": payload.get("efficiency_ratio"),
+                    "regime_multiplier": payload.get("regime_multiplier"),
+                    "sigma_alpha": payload.get("sigma_alpha"),
+                    "net_alpha": payload.get("net_alpha"),
+                    "net_edge_threshold": payload.get("net_edge_threshold"),
+                }
+            )
+    return events
+
+
+def _replay_window_count(
+    rows: int,
+    *,
+    lookback: int,
+    pred_len: int,
+    stride: int,
+) -> int:
+    return len(range(lookback, rows - pred_len + 1, stride))
 
 
 def _resolve_device(requested: str) -> torch.device:
@@ -174,6 +329,10 @@ def _load_pretrained_component(component_class, identifier: str, label: str):
 def build_replay(
     args: argparse.Namespace,
 ) -> tuple[ReplayRunner, OrderManagementSystem, pd.DataFrame, str]:
+    if args.bars < 2:
+        raise ValueError("--bars must be at least two")
+    if args.step < 1:
+        raise ValueError("--step must be at least one")
     if args.max_bars is not None and args.max_bars < 1:
         raise ValueError("--max-bars must be positive")
     if args.spread_bps < 0:
@@ -181,8 +340,8 @@ def build_replay(
     if args.commission_per_unit < 0:
         raise ValueError("--commission-per-unit cannot be negative")
 
-    if not args.data.is_file():
-        generate_synthetic_csv(args.data)
+    if args.regenerate or not args.data.is_file():
+        generate_synthetic_csv(args.data, rows=args.bars)
     frame = load_market_data(args.data)
     if args.max_bars is not None:
         frame = frame.iloc[: args.max_bars]
@@ -194,6 +353,21 @@ def build_replay(
         )
     if not 1 <= args.n_paths:
         raise ValueError("--n-paths must be at least one")
+    if args.debug:
+        expected_windows = _replay_window_count(
+            len(frame),
+            lookback=args.lookback,
+            pred_len=args.pred_len,
+            stride=args.step,
+        )
+        print(
+            f"Replay input: {args.data} | {len(frame)} valid rows | "
+            f"--bars={args.bars} (generation target only) | "
+            f"lookback={args.lookback} | pred_len={args.pred_len} | "
+            f"step={args.step} | expected windows={expected_windows}"
+        )
+        if args.regenerate:
+            print("--regenerate will replace the selected input with synthetic OHLCV.")
 
     secret = _load_risk_secret(args.risk_secret_env)
     device = _resolve_device(args.device)
@@ -208,17 +382,24 @@ def build_replay(
         device=device,
         max_context=512,
         n_paths=args.n_paths,
+        seed=args.seed,
+        model_identifier=args.model,
+        tokenizer_identifier=args.tokenizer,
     )
 
-    risk_limits = RiskLimits(
-        min_risk_pct=0.0025,
-        max_risk_pct=0.02,
-        daily_loss_limit_pct=0.05,
-        max_drawdown_pct=0.15,
-        max_var_pct_equity=0.03,
-        max_es_pct_equity=0.05,
-        drawdown_tiers=((0.05, 0.75), (0.10, 0.50)),
-    )
+    risk_limits = getattr(args, "risk_limits", None)
+    if risk_limits is None:
+        risk_limits = RiskLimits(
+            min_risk_pct=0.0025,
+            max_risk_pct=0.02,
+            daily_loss_limit_pct=0.05,
+            max_drawdown_pct=0.15,
+            max_var_pct_equity=0.03,
+            max_es_pct_equity=0.05,
+            drawdown_tiers=((0.05, 0.75), (0.10, 0.50)),
+        )
+    if not isinstance(risk_limits, RiskLimits):
+        raise TypeError("risk_limits must be a RiskLimits instance")
     risk_gate = RiskGate(secret, limits=risk_limits)
 
     spread = float(frame["close"].median()) * args.spread_bps / 10_000
@@ -256,6 +437,7 @@ def build_replay(
         minimum_risk_reward=1.5,
         commission_per_unit=commission,
         periods_per_year=252,
+        max_data_age_seconds=args.max_data_age_seconds,
     )
     runner = ReplayRunner(
         forecaster=forecaster,
@@ -275,7 +457,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     oms: OrderManagementSystem | None = None
     try:
         runner, oms, frame, symbol = build_replay(args)
-        report = runner.run(frame, symbol=symbol)
+        report = runner.run(
+            frame,
+            symbol=symbol,
+            stride=args.step,
+            seed=args.seed,
+        )
         print("\nHistorical replay performance")
         print(f"Symbol:               {report['symbol']}")
         print(f"Bars processed:       {report['bars_processed']}")
@@ -292,6 +479,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Net P&L:              {report['net_pnl']:.2f}")
         print(f"Final Equity:         {report['final_equity']:.2f}")
         print(f"Audit Log:            {args.audit}")
+        (
+            setups_proposed,
+            rejection_reasons,
+            risk_vetoes,
+            executed_trades,
+        ) = _replay_diagnostics(args.audit, report["run_id"])
+        print("\nReplay diagnostics")
+        print(f"Bars evaluated:       {report['bars_processed']}")
+        print(f"Setups proposed:      {setups_proposed}")
+        print(f"A4 risk vetoes:       {risk_vetoes}")
+        print(f"Executed trades:      {executed_trades}")
+        print("A3 rejection reasons:")
+        if rejection_reasons:
+            for reason, count in sorted(rejection_reasons.items()):
+                print(f"  {reason}: {count}")
+        else:
+            print("  none")
+        if args.debug:
+            debug_events = _read_a3_debug_events(args.audit, report["run_id"])
+            print(f"\nA3 gate debug: {len(debug_events)} decisions")
+            for event in debug_events[:10]:
+                print(
+                    "  "
+                    f"{event['decision_id']}: "
+                    f"edge={event['kronos_edge']}, "
+                    f"m_regime={event['regime_multiplier']}, "
+                    f"net_alpha={event['net_alpha']}, "
+                    f"sigma_alpha={event['sigma_alpha']}, "
+                    f"threshold={event['net_edge_threshold']}, "
+                    f"entropy={event['normalized_entropy']}, "
+                    f"ER={event['efficiency_ratio']}, "
+                    f"reasons={event['rejection_reasons']}"
+                )
+            if len(debug_events) > 10:
+                print(f"  ... {len(debug_events) - 10} additional decisions")
         return 0
     except Exception as error:
         print(f"Replay failed: {error}", file=sys.stderr)

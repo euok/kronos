@@ -6,8 +6,8 @@ import math
 import time
 import uuid
 from collections import deque
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -15,15 +15,21 @@ import numpy as np
 import pandas as pd
 
 from services.agents.macro_agent import MacroAgent, MacroAssessment
-from services.agents.trigger_agent import TriggerDecision, evaluate_trade_setup
+from services.agents.trigger_agent import (
+    TriggerDecision,
+    evaluate_trade_setup,
+    quantize_trade_proposal,
+)
 from services.audit.audit_service import AuditService
 from services.execution.oms import (
-    BrokerPosition,
     MockBroker,
     OrderManagementSystem,
-    OrderState,
 )
-from services.risk.risk_gate import EventBlackout, RiskContext, RiskDecision, RiskGate
+from services.execution.exit_supervisor import ExitSupervisor
+from services.forecaster_service import seed_generators
+from services.instruments import price_is_tick_aligned, quantize_price
+from services.risk.risk_gate import EventBlackout, RiskContext, RiskGate
+from services.tca import TCATracker, TradeTCARecord
 
 
 TIMESTAMP_COLUMNS = ("timestamps", "timestamp", "datetime", "date")
@@ -101,6 +107,192 @@ def load_market_data(source: str | Path | pd.DataFrame) -> pd.DataFrame:
     return frame.loc[:, FEATURE_COLUMNS]
 
 
+def _synthetic_soak_bars(
+    symbol: str,
+    *,
+    seed: int,
+    rows: int = 512,
+) -> pd.DataFrame:
+    symbol_seed = seed + sum(ord(character) for character in symbol)
+    rng = np.random.default_rng(symbol_seed)
+    base_price = (
+        60_000.0
+        if symbol == "BTC/USDT"
+        else 2_000.0
+        if symbol == "XAU/USD"
+        else 1.1
+        if symbol == "EUR/USD"
+        else 100.0
+    )
+    returns = rng.normal(0.00005, 0.0015, rows)
+    close = base_price * np.exp(np.cumsum(returns))
+    open_price = np.concatenate(([base_price], close[:-1]))
+    wick = np.maximum(0.0001, np.abs(close - open_price) * 0.25)
+    timestamps = pd.date_range(
+        "2020-01-02",
+        periods=rows,
+        freq="min",
+        tz="UTC",
+    )
+    return pd.DataFrame(
+        {
+            "timestamps": timestamps,
+            "open": open_price,
+            "high": np.maximum(open_price, close) + wick,
+            "low": np.minimum(open_price, close) - wick,
+            "close": close,
+            "volume": rng.integers(1_000, 10_000, size=rows),
+        }
+    )
+
+
+def get_soak_cycle_provider(
+    *,
+    oms: OrderManagementSystem,
+    risk_gate: RiskGate,
+    audit_service: AuditService,
+    symbols: Iterable[str],
+    data_source: str | Path | pd.DataFrame | Mapping[
+        str, str | Path | pd.DataFrame
+    ] | None = None,
+    seed: int = 42,
+    pred_len: int = 1,
+) -> Callable[..., dict[str, Any]]:
+    """Build a deterministic, looping historical/mock paper-soak bar provider.
+
+    The returned cycle function emits one completed bar per selected symbol in
+    round-robin order. It never uses future bars to synthesize an alpha forecast
+    and does not submit orders; a strategy provider can layer signal logic on
+    these market-only observations.
+    """
+    if not isinstance(oms, OrderManagementSystem):
+        raise TypeError("oms must be an OrderManagementSystem")
+    if not isinstance(risk_gate, RiskGate) or oms.risk_gate is not risk_gate:
+        raise TypeError("oms must use the supplied risk_gate")
+    if not isinstance(audit_service, AuditService):
+        raise TypeError("audit_service must be an AuditService")
+    active_symbols = tuple(symbol.strip() for symbol in symbols)
+    if (
+        not active_symbols
+        or any(not symbol for symbol in active_symbols)
+        or len(set(active_symbols)) != len(active_symbols)
+    ):
+        raise ValueError("symbols must contain unique, non-empty instrument names")
+    for symbol in active_symbols:
+        spec = risk_gate.get_instrument_spec(symbol)
+        if spec is None:
+            raise ValueError(f"Soak symbol {symbol!r} is not approved by RiskGate")
+        if spec.settlement_mode != "T+0":
+            raise ValueError(f"Soak symbol {symbol!r} is not eligible for intraday use")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("seed must be an integer")
+    if isinstance(pred_len, bool) or not isinstance(pred_len, int) or pred_len < 1:
+        raise ValueError("pred_len must be a positive integer")
+
+    data_by_symbol: dict[str, pd.DataFrame] = {}
+    source_by_symbol: dict[str, str] = {}
+    if data_source is None:
+        project_root = Path(__file__).resolve().parents[2]
+        repository_root = project_root.parent
+        defaults = (
+            project_root / "data" / "historical_prices.csv",
+            repository_root / "data" / "historical_prices.csv",
+        )
+        historical_path = next((path for path in defaults if path.is_file()), None)
+        if historical_path is not None:
+            historical = load_market_data(historical_path)
+            for symbol in active_symbols:
+                data_by_symbol[symbol] = historical.copy()
+                source_by_symbol[symbol] = str(historical_path)
+        else:
+            for symbol in active_symbols:
+                data_by_symbol[symbol] = load_market_data(
+                    _synthetic_soak_bars(symbol, seed=seed)
+                )
+                source_by_symbol[symbol] = "deterministic_synthetic"
+    elif isinstance(data_source, Mapping):
+        missing_symbols = set(active_symbols).difference(data_source)
+        if missing_symbols:
+            raise ValueError(
+                f"data_source is missing symbols: {sorted(missing_symbols)}"
+            )
+        for symbol in active_symbols:
+            data_by_symbol[symbol] = load_market_data(data_source[symbol])
+            source_by_symbol[symbol] = "injected_mock"
+    else:
+        loaded = load_market_data(data_source)
+        source_name = (
+            str(Path(data_source).resolve())
+            if isinstance(data_source, (str, Path))
+            else "injected_mock"
+        )
+        for symbol in active_symbols:
+            data_by_symbol[symbol] = loaded.copy()
+            source_by_symbol[symbol] = source_name
+
+    regime_agents = {
+        symbol: MacroAgent(lambda prompt, text: {})
+        for symbol in active_symbols
+    }
+    last_processed_index = {symbol: -1 for symbol in active_symbols}
+
+    def provide_cycle(
+        *,
+        cycle: int,
+        exit_supervisor: ExitSupervisor,
+        tca_tracker: TCATracker,
+    ) -> dict[str, Any]:
+        if isinstance(cycle, bool) or not isinstance(cycle, int) or cycle < 1:
+            raise ValueError("cycle must be a positive integer")
+        if not isinstance(exit_supervisor, ExitSupervisor):
+            raise TypeError("exit_supervisor must be an ExitSupervisor")
+        if not isinstance(tca_tracker, TCATracker):
+            raise TypeError("tca_tracker must be a TCATracker")
+        symbol_index = (cycle - 1) % len(active_symbols)
+        symbol = active_symbols[symbol_index]
+        bars = data_by_symbol[symbol]
+        bar_index = ((cycle - 1) // len(active_symbols)) % len(bars)
+        if bar_index < last_processed_index[symbol]:
+            regime_agents[symbol].reset_regime()
+            last_processed_index[symbol] = -1
+        snapshot = regime_agents[symbol].current_regime_snapshot
+        if bar_index > last_processed_index[symbol]:
+            for close in bars["close"].iloc[
+                last_processed_index[symbol] + 1 : bar_index + 1
+            ]:
+                snapshot = regime_agents[symbol].update_regime(float(close))
+            last_processed_index[symbol] = bar_index
+
+        row = bars.iloc[bar_index]
+        timestamp = bars.index[bar_index].isoformat()
+        bar = {
+            "symbol": symbol,
+            "timestamp": timestamp,
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+            "volume": float(row["volume"]),
+        }
+        return {
+            "strategy_status": "historical_mock_data_only",
+            "data_source": source_by_symbol[symbol],
+            "cycle": cycle,
+            **bar,
+            "market_bar": bar,
+            "pred_len": pred_len,
+            "alpha_forecast": None,
+            "regime_label": snapshot.regime_label,
+            "permutation_entropy": snapshot.permutation_entropy,
+            "regime_permission_multiplier": (
+                snapshot.regime_permission_multiplier
+            ),
+            "recent_signal_rejections": ["no_alpha_forecast_configured"],
+        }
+
+    return provide_cycle
+
+
 @dataclass(frozen=True)
 class ReplayConfig:
     lookback: int = 400
@@ -118,6 +310,8 @@ class ReplayConfig:
     commission_per_unit: float = 0.0
     exit_slippage_per_unit: float = 0.0
     periods_per_year: int = 252
+    max_data_age_seconds: float = 86_400.0
+    max_hold_bars: int | None = None
     structure_options: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -135,6 +329,7 @@ class ReplayConfig:
             "minimum_risk_reward",
             "commission_per_unit",
             "exit_slippage_per_unit",
+            "max_data_age_seconds",
         ):
             value = getattr(self, name)
             if not math.isfinite(value):
@@ -158,6 +353,16 @@ class ReplayConfig:
             raise ValueError("Costs and slippage limits cannot be negative")
         if self.minimum_risk_reward <= 0 or self.periods_per_year < 1:
             raise ValueError("minimum_risk_reward and periods_per_year must be positive")
+        if self.max_data_age_seconds <= 0:
+            raise ValueError("max_data_age_seconds must be positive")
+        if self.max_hold_bars is None:
+            object.__setattr__(self, "max_hold_bars", self.pred_len)
+        if (
+            isinstance(self.max_hold_bars, bool)
+            or not isinstance(self.max_hold_bars, int)
+            or self.max_hold_bars < 1
+        ):
+            raise ValueError("max_hold_bars must be a positive integer")
         if not isinstance(self.market_spread_normal, bool):
             raise ValueError("market_spread_normal must be boolean")
 
@@ -167,6 +372,334 @@ MacroEventsProvider = Callable[
     Iterable[Mapping[str, Any]],
 ]
 TriggerEvaluator = Callable[..., TriggerDecision]
+
+
+class ReplayResult(dict[str, Any]):
+    """Mapping-compatible report plus JSON-ready artifacts for inspection."""
+
+    def __init__(
+        self,
+        *args: Any,
+        artifacts: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.artifacts = dict(artifacts or {"bars": [], "decisions": []})
+
+
+def _forecast_artifact(
+    forecast: Mapping[str, Any],
+    future: pd.DataFrame,
+) -> dict[str, Any]:
+    summary = forecast.get("summary")
+    if not isinstance(summary, Mapping):
+        return {"bands": [], "calibration_observation_count": None}
+    calibration_count = summary.get("calibration_observation_count")
+    horizons = summary.get("horizons")
+    bands: list[dict[str, Any]] = []
+    if isinstance(horizons, (list, tuple)):
+        for index, horizon in enumerate(horizons):
+            if not isinstance(horizon, Mapping):
+                continue
+            quantiles = horizon.get("cumulative_return_quantiles")
+            conformal = horizon.get("calibrated_cumulative_return_interval")
+            if not isinstance(quantiles, Mapping):
+                continue
+            if index >= len(future):
+                break
+            price = float(forecast.get("entry_price", future["close"].iloc[0]))
+            band: dict[str, Any] = {
+                "horizon": index + 1,
+                "timestamp": pd.Timestamp(future.index[index]).isoformat(),
+                "q10_price": price * (1 + float(quantiles["q10"])),
+                "q50_price": price * (1 + float(quantiles["q50"])),
+                "q90_price": price * (1 + float(quantiles["q90"])),
+                "conformal_lower_price": None,
+                "conformal_upper_price": None,
+            }
+            if (
+                isinstance(conformal, Mapping)
+                and isinstance(calibration_count, (int, float))
+                and calibration_count > 0
+            ):
+                band["conformal_lower_price"] = price * (
+                    1 + float(conformal["lower"])
+                )
+                band["conformal_upper_price"] = price * (
+                    1 + float(conformal["upper"])
+                )
+            bands.append(band)
+    if not bands:
+        path_summary = summary.get("path_summary")
+        samples = (
+            path_summary.get("terminal_return_samples")
+            if isinstance(path_summary, Mapping)
+            else None
+        )
+        if isinstance(samples, (list, tuple)) and samples and len(future):
+            returns = np.asarray(samples, dtype=float)
+            if not np.isfinite(returns).all():
+                raise ValueError("Forecast terminal samples must be finite")
+            entry_price = float(forecast.get("entry_price", future["close"].iloc[0]))
+            q10, q50, q90 = np.quantile(returns, [0.1, 0.5, 0.9])
+            bands.append(
+                {
+                    "horizon": len(future),
+                    "timestamp": pd.Timestamp(future.index[-1]).isoformat(),
+                    "q10_price": entry_price * float(np.exp(q10)),
+                    "q50_price": entry_price * float(np.exp(q50)),
+                    "q90_price": entry_price * float(np.exp(q90)),
+                    "conformal_lower_price": None,
+                    "conformal_upper_price": None,
+                }
+            )
+    return {
+        "bands": bands,
+        "calibration_observation_count": (
+            int(calibration_count)
+            if isinstance(calibration_count, (int, float))
+            else None
+        ),
+        "uncertainty": {
+            key: value
+            for key, value in summary.get("path_summary", {}).items()
+            if key != "terminal_return_samples"
+        }
+        if isinstance(summary.get("path_summary"), Mapping)
+        else {},
+    }
+
+
+def _risk_checks(
+    risk_gate: RiskGate,
+    context: RiskContext,
+    proposal: Any,
+    decision: Any,
+    symbol: str,
+) -> list[dict[str, Any]]:
+    limits = risk_gate.limits
+    reasons = set(decision.rejection_reasons)
+    checks: list[dict[str, Any]] = []
+
+    def add(
+        name: str,
+        measured: Any,
+        limit: Any,
+        passed: bool | None,
+        reason: str | None = None,
+    ) -> None:
+        checks.append(
+            {
+                "name": name,
+                "status": (
+                    "NOT_EVALUATED"
+                    if passed is None
+                    else "PASS"
+                    if passed
+                    else "FAIL"
+                ),
+                "measured": measured,
+                "limit": limit,
+                "reason": reason,
+            }
+        )
+
+    instrument = risk_gate.get_instrument_spec(symbol)
+    instrument_ok = instrument is not None and instrument.settlement_mode == "T+0"
+    add(
+        "approved_intraday_instrument",
+        (
+            {
+                "symbol": symbol,
+                "settlement_mode": instrument.settlement_mode,
+            }
+            if instrument is not None
+            else {"symbol": symbol, "settlement_mode": None}
+        ),
+        "registered T+0 instrument",
+        instrument_ok,
+        next(
+            (
+                reason
+                for reason in reasons
+                if reason
+                in {
+                    "instrument_not_approved",
+                    "instrument_not_intraday_eligible",
+                }
+            ),
+            None,
+        ),
+    )
+    try:
+        now = pd.Timestamp(context.now)
+        data_ts = pd.Timestamp(context.data_timestamp) if context.data_timestamp else None
+        heartbeat_ts = (
+            pd.Timestamp(context.heartbeat_timestamp)
+            if context.heartbeat_timestamp
+            else None
+        )
+        if now.tzinfo is None:
+            now = now.tz_localize("UTC")
+        if data_ts is not None and data_ts.tzinfo is None:
+            data_ts = data_ts.tz_localize("UTC")
+        if heartbeat_ts is not None and heartbeat_ts.tzinfo is None:
+            heartbeat_ts = heartbeat_ts.tz_localize("UTC")
+        freshness = [
+            (now - timestamp).total_seconds()
+            for timestamp in (data_ts, heartbeat_ts)
+            if timestamp is not None
+        ]
+        freshness_ok = (
+            data_ts is not None
+            and heartbeat_ts is not None
+            and all(0 <= age <= context.max_data_age_seconds for age in freshness)
+        )
+    except (TypeError, ValueError, OverflowError):
+        freshness = []
+        freshness_ok = False
+    freshness_reasons = {
+        "evaluation_timestamp_invalid",
+        "data_timestamp_missing",
+        "heartbeat_timestamp_missing",
+        "data_timestamp_invalid",
+        "heartbeat_timestamp_invalid",
+        "data_timestamp_in_future",
+        "heartbeat_timestamp_in_future",
+        "stale_market_data",
+        "stale_heartbeat",
+    }
+    freshness_reason = next(
+        (reason for reason in reasons if reason in freshness_reasons),
+        None,
+    )
+    add(
+        "market_and_heartbeat_freshness",
+        freshness,
+        {"max_age_seconds": context.max_data_age_seconds},
+        False if freshness_reason else (
+            freshness_ok if instrument_ok else None
+        ),
+        freshness_reason,
+    )
+    early_gate_rejection = (
+        not instrument_ok
+        or not freshness_ok
+        or context.reconciliation_halted
+        or "price_not_on_tick" in reasons
+    )
+    add(
+        "reconciliation",
+        context.reconciliation_halted,
+        False,
+        False if "reconciliation_halted" in reasons else (
+            None if not instrument_ok or not freshness_ok else not context.reconciliation_halted
+        ),
+        "reconciliation_halted" if "reconciliation_halted" in reasons else None,
+    )
+    prices = (
+        *getattr(proposal, "entry_zone", ()),
+        getattr(proposal, "invalidation_level", None),
+        getattr(proposal, "target_level", None),
+    )
+    tick_aligned = bool(instrument) and all(
+        price is not None and price_is_tick_aligned(price, instrument)
+        for price in prices
+    )
+    add(
+        "proposal_tick_alignment",
+        list(prices),
+        str(instrument.tick_size) if instrument is not None else None,
+        False if "price_not_on_tick" in reasons else (
+            None if not instrument_ok or not freshness_ok or context.reconciliation_halted else tick_aligned
+        ),
+        "price_not_on_tick" if "price_not_on_tick" in reasons else None,
+    )
+    detailed_checks_ready = not early_gate_rejection and tick_aligned
+    add(
+        "daily_loss",
+        context.daily_pnl,
+        f"> {-context.equity * limits.daily_loss_limit_pct}",
+        None if not detailed_checks_ready else context.daily_pnl > -context.equity * limits.daily_loss_limit_pct,
+        "daily_loss_limit_exceeded" if "daily_loss_limit_exceeded" in reasons else None,
+    )
+    drawdown = max(
+        0.0,
+        (context.peak_equity - context.equity) / context.peak_equity,
+    )
+    add(
+        "maximum_drawdown",
+        drawdown,
+        f"< {limits.max_drawdown_pct}",
+        None if not detailed_checks_ready else drawdown < limits.max_drawdown_pct,
+        "maximum_drawdown_exceeded" if "maximum_drawdown_exceeded" in reasons else None,
+    )
+    add(
+        "open_positions",
+        context.open_positions,
+        f"< {limits.max_open_positions}",
+        None if not detailed_checks_ready else context.open_positions < limits.max_open_positions,
+        "maximum_open_positions_reached" if "maximum_open_positions_reached" in reasons else None,
+    )
+    add(
+        "orders_per_minute",
+        context.orders_last_minute,
+        f"< {limits.max_orders_per_minute}",
+        None if not detailed_checks_ready else context.orders_last_minute < limits.max_orders_per_minute,
+        "maximum_orders_per_minute_reached" if "maximum_orders_per_minute_reached" in reasons else None,
+    )
+    try:
+        blackout_active = any(
+            window.contains(_utc_datetime(context.now))
+            for window in context.event_blackouts
+        )
+    except (TypeError, ValueError, OverflowError):
+        blackout_active = None
+    add(
+        "event_blackout",
+        blackout_active,
+        False,
+        None if not detailed_checks_ready or blackout_active is None else not blackout_active,
+        "event_blackout_active" if "event_blackout_active" in reasons else None,
+    )
+    collar = context.reference_price * limits.price_collar_pct
+    entry_zone = getattr(proposal, "entry_zone", None)
+    collar_pass = (
+        entry_zone is not None
+        and entry_zone[0] >= context.reference_price - collar
+        and entry_zone[1] <= context.reference_price + collar
+    )
+    add(
+        "price_collar",
+        list(entry_zone) if entry_zone is not None else None,
+        {
+            "min": context.reference_price - collar,
+            "max": context.reference_price + collar,
+        },
+        None if not detailed_checks_ready else (
+            False if "price_collar_breached" in reasons else collar_pass
+        ),
+        "price_collar_breached" if "price_collar_breached" in reasons else None,
+    )
+    add(
+        "portfolio_var",
+        decision.portfolio_var,
+        context.equity * limits.max_var_pct_equity,
+        None if not detailed_checks_ready or decision.portfolio_var is None else (
+            decision.portfolio_var <= context.equity * limits.max_var_pct_equity
+        ),
+        "portfolio_var_limit_exceeded" if "portfolio_var_limit_exceeded" in reasons else None,
+    )
+    add(
+        "portfolio_expected_shortfall",
+        decision.portfolio_es,
+        context.equity * limits.max_es_pct_equity,
+        None if not detailed_checks_ready or decision.portfolio_es is None else (
+            decision.portfolio_es <= context.equity * limits.max_es_pct_equity
+        ),
+        "portfolio_es_limit_exceeded" if "portfolio_es_limit_exceeded" in reasons else None,
+    )
+    return checks
 
 
 class ReplayRunner:
@@ -188,6 +721,8 @@ class ReplayRunner:
         config: ReplayConfig | None = None,
         macro_events_provider: MacroEventsProvider | None = None,
         trigger_evaluator: TriggerEvaluator = evaluate_trade_setup,
+        stop_requested: Callable[[], bool] | None = None,
+        telemetry_callback: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         if not callable(getattr(forecaster, "forecast", None)):
             raise TypeError("forecaster must provide a forecast method")
@@ -205,6 +740,10 @@ class ReplayRunner:
             raise TypeError("macro_events_provider must be callable")
         if not callable(trigger_evaluator):
             raise TypeError("trigger_evaluator must be callable")
+        if stop_requested is not None and not callable(stop_requested):
+            raise TypeError("stop_requested must be callable")
+        if telemetry_callback is not None and not callable(telemetry_callback):
+            raise TypeError("telemetry_callback must be callable")
         self.forecaster = forecaster
         self.macro_agent = macro_agent
         self.risk_gate = risk_gate
@@ -213,6 +752,8 @@ class ReplayRunner:
         self.config = config or ReplayConfig()
         self.macro_events_provider = macro_events_provider
         self.trigger_evaluator = trigger_evaluator
+        self.stop_requested = stop_requested
+        self.telemetry_callback = telemetry_callback
 
     def run(
         self,
@@ -221,8 +762,21 @@ class ReplayRunner:
         symbol: str | None = None,
         start: datetime | str | None = None,
         end: datetime | str | None = None,
-    ) -> dict[str, Any]:
-        """Replay a CSV or frame and return trade-level performance metrics."""
+        stride: int = 1,
+        seed: int = 42,
+        run_id: str | None = None,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> ReplayResult:
+        """Replay a CSV or frame, evaluating every ``stride``-th window."""
+        if isinstance(stride, bool) or not isinstance(stride, int) or stride < 1:
+            raise ValueError("stride must be a positive integer")
+        if run_id is not None and (
+            not isinstance(run_id, str) or not run_id.strip()
+        ):
+            raise ValueError("run_id must be a non-empty string when supplied")
+        if progress_callback is not None and not callable(progress_callback):
+            raise TypeError("progress_callback must be callable")
+        seed_generators(seed)
         source_path = Path(source) if isinstance(source, (str, Path)) else None
         if source_path is not None and source_path.is_dir():
             files = sorted(source_path.glob("*.csv"))
@@ -234,6 +788,14 @@ class ReplayRunner:
                     symbol=symbol or path.stem,
                     start=start,
                     end=end,
+                    stride=stride,
+                    seed=seed,
+                    run_id=(
+                        f"{run_id}-{path.stem}"
+                        if run_id is not None
+                        else None
+                    ),
+                    progress_callback=progress_callback,
                 )
                 for path in files
             ]
@@ -243,6 +805,10 @@ class ReplayRunner:
             symbol=symbol or (source_path.stem if source_path else "REPLAY"),
             start=start,
             end=end,
+            stride=stride,
+            seed=seed,
+            run_id=run_id,
+            progress_callback=progress_callback,
         )
 
     def _run_frame(
@@ -252,7 +818,11 @@ class ReplayRunner:
         symbol: str,
         start: datetime | str | None,
         end: datetime | str | None,
-    ) -> dict[str, Any]:
+        stride: int,
+        seed: int,
+        run_id: str | None,
+        progress_callback: Callable[[int, int], None] | None,
+    ) -> ReplayResult:
         if start is not None:
             frame = frame.loc[frame.index >= _utc_timestamp(start)]
         if end is not None:
@@ -261,8 +831,22 @@ class ReplayRunner:
             raise ValueError(
                 "Replay requires at least lookback + pred_len rows after date filtering"
             )
+        instrument_spec = self.risk_gate.get_instrument_spec(symbol)
+        if instrument_spec is None:
+            raise ValueError(
+                f"Replay symbol {symbol!r} is not in the approved instrument registry"
+            )
+        if instrument_spec.settlement_mode != "T+0":
+            raise ValueError(
+                f"Replay symbol {symbol!r} is not eligible for intraday execution"
+            )
+        self.macro_agent.reset_regime()
 
-        run_id = uuid.uuid4().hex
+        seed_generators(seed)
+        set_forecaster_seed = getattr(self.forecaster, "set_seed", None)
+        if callable(set_forecaster_seed):
+            set_forecaster_seed(seed)
+        run_id = run_id or uuid.uuid4().hex
         config_dict = asdict(self.config)
         self.audit.record(
             "A6",
@@ -270,8 +854,20 @@ class ReplayRunner:
             {
                 "symbol": symbol,
                 "rows": len(frame),
+                "stride": stride,
                 "config": config_dict,
                 "forecaster": type(self.forecaster).__name__,
+                "seed": seed,
+                "model_identifier": getattr(
+                    self.forecaster, "model_identifier", None
+                ),
+                "tokenizer_identifier": getattr(
+                    self.forecaster, "tokenizer_identifier", None
+                ),
+                "model_fingerprint": getattr(
+                    self.forecaster, "model_fingerprint", None
+                ),
+                "limits_digest": self.risk_gate.limits_digest,
             },
             run_id=run_id,
             timestamp=frame.index[0],
@@ -282,16 +878,115 @@ class ReplayRunner:
         closed_returns: list[float] = []
         order_times: deque[datetime] = deque()
         trade_results: list[dict[str, Any]] = []
+        tca_tracker = TCATracker()
         slippages: list[float] = []
         approved_count = 0
+        regime_cursor = 0
+        bar_artifacts = [
+            {
+                "index": index,
+                "timestamp": pd.Timestamp(timestamp).isoformat(),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]),
+                "regime_label": None,
+                "permutation_entropy": None,
+                "efficiency_ratio": None,
+                "blackout_active": None,
+                "stop_loss": None,
+                "take_profit": None,
+                "markers": [],
+            }
+            for index, (timestamp, row) in enumerate(frame.iterrows())
+        ]
+        decision_artifacts: list[dict[str, Any]] = []
+        exit_supervisor = ExitSupervisor(
+            max_hold_bars=min(
+                self.config.max_hold_bars or self.config.pred_len,
+                self.config.pred_len,
+            ),
+            max_slippage=self.config.exit_slippage_per_unit,
+        )
         self.oms.reconcile_once()
 
         final_cursor = len(frame) - self.config.pred_len + 1
-        for cursor in range(self.config.lookback, final_cursor):
+        cursors = range(self.config.lookback, final_cursor, stride)
+        processed_windows = 0
+        halted_by_kill_switch = False
+
+        def publish_telemetry(
+            *,
+            now: datetime,
+            portfolio_var: float | None = None,
+            portfolio_es: float | None = None,
+            blackout_active: bool | None = None,
+        ) -> None:
+            if self.telemetry_callback is None:
+                return
+            drawdown = max(0.0, (peak_equity - equity) / peak_equity)
+            drawdown_tier = "NORMAL"
+            for threshold, _ in self.risk_gate.limits.drawdown_tiers:
+                if drawdown >= threshold:
+                    drawdown_tier = f"{threshold:.0%}"
+            self.telemetry_callback({
+                "timestamp": now.isoformat(),
+                "equity": equity,
+                "daily_pnl": daily_pnl_by_date.get(now.date(), 0.0),
+                "peak_equity": peak_equity,
+                "drawdown_pct": drawdown,
+                "drawdown_tier": drawdown_tier,
+                "portfolio_var": portfolio_var,
+                "portfolio_es": portfolio_es,
+                "exposure_units": self.oms.worst_case_exposure_units,
+                "orders_last_minute": sum(
+                    0 <= (now - timestamp).total_seconds() < 60
+                    for timestamp in order_times
+                ),
+                "blackout_active": blackout_active,
+            })
+
+        for completed, cursor in enumerate(cursors, start=1):
+            if self.stop_requested is not None and self.stop_requested():
+                self.oms.global_kill_switch(reason="operator_kill_switch")
+                halted_by_kill_switch = True
+                self.audit.record(
+                    "A6",
+                    "replay_halted_by_operator_kill_switch",
+                    {"reason": "operator_kill_switch"},
+                    run_id=run_id,
+                    timestamp=frame.index[min(cursor, len(frame) - 1)],
+                )
+                break
+            if progress_callback is not None:
+                progress_callback(processed_windows, len(cursors))
+            self.oms.reconcile_once()
             history = frame.iloc[cursor - self.config.lookback : cursor]
             future = frame.iloc[cursor : cursor + self.config.pred_len]
             now = _utc_datetime(future.index[0])
+            processed_windows += 1
+            publish_telemetry(now=now)
             decision_id = f"{run_id}:{symbol}:{cursor}"
+            decision_trace: dict[str, Any] = {
+                "decision_id": decision_id,
+                "symbol": symbol,
+                "timestamp": now.isoformat(),
+                "bar_index": cursor,
+                "outcome": "evaluating",
+                "rejection_stage": None,
+                "rejection_reasons": [],
+                "forecaster": {},
+                "macro": {},
+                "trigger": {},
+                "risk_gate": {"evaluated": False, "checks": []},
+                "approval": {
+                    "present": False,
+                    "signature_verified": None,
+                },
+                "execution": {"state": "not_submitted", "fill": None},
+                "exit": {"state": "not_evaluated", "orders": []},
+            }
             x_ts = pd.Series(history.index, index=history.index, name="timestamps")
             y_ts = pd.Series(future.index, index=future.index, name="timestamps")
 
@@ -303,6 +998,7 @@ class ReplayRunner:
                     pred_len=self.config.pred_len,
                 )
             )
+            decision_trace["forecaster"] = _forecast_artifact(forecast, future)
             self.audit.record(
                 "A1",
                 "forecast",
@@ -313,6 +1009,21 @@ class ReplayRunner:
                 latency_ms=latency,
             )
 
+            regime_snapshot = self.macro_agent.current_regime_snapshot
+            for regime_index in range(regime_cursor, cursor):
+                regime_snapshot = self.macro_agent.update_regime(
+                    float(frame["close"].iloc[regime_index])
+                )
+                bar_artifacts[regime_index]["regime_label"] = (
+                    regime_snapshot.regime_label
+                )
+                bar_artifacts[regime_index]["permutation_entropy"] = (
+                    regime_snapshot.permutation_entropy
+                )
+            regime_cursor = cursor
+            current_bar = bar_artifacts[cursor]
+            current_bar["regime_label"] = regime_snapshot.regime_label
+            current_bar["permutation_entropy"] = regime_snapshot.permutation_entropy
             events = (
                 self.macro_events_provider(now, history.copy())
                 if self.macro_events_provider is not None
@@ -334,6 +1045,20 @@ class ReplayRunner:
                     blackout_end=None,
                 )
             )
+            macro = replace(
+                macro,
+                permutation_entropy=regime_snapshot.permutation_entropy,
+                regime_label=regime_snapshot.regime_label,
+                regime_permission_multiplier=(
+                    regime_snapshot.regime_permission_multiplier
+                ),
+            )
+            decision_trace["macro"] = {
+                **macro.to_dict(),
+                "candidate_regime_label": regime_snapshot.candidate_regime_label,
+            }
+            current_bar["blackout_active"] = macro.blackout_active
+            publish_telemetry(now=now, blackout_active=macro.blackout_active)
             self.audit.record(
                 "A2",
                 "macro_assessment",
@@ -347,20 +1072,67 @@ class ReplayRunner:
                 latency_ms=latency,
             )
 
+            trigger_options: dict[str, Any] = {
+                "spread": self.config.spread,
+                "commission": self.config.commission,
+                "slippage": self.config.slippage,
+                "market_spread_normal": self.config.market_spread_normal,
+                "max_spread": self.config.max_spread,
+                "minimum_risk_reward": self.config.minimum_risk_reward,
+                "structure_options": dict(self.config.structure_options),
+            }
+            if self.trigger_evaluator is evaluate_trade_setup:
+                trigger_options["instrument_spec"] = instrument_spec
+                trigger_options["pred_len"] = self.config.pred_len
             trigger_decision, latency = self._timed(
                 lambda: self.trigger_evaluator(
                     forecast,
                     macro,
                     history,
-                    spread=self.config.spread,
-                    commission=self.config.commission,
-                    slippage=self.config.slippage,
-                    market_spread_normal=self.config.market_spread_normal,
-                    max_spread=self.config.max_spread,
-                    minimum_risk_reward=self.config.minimum_risk_reward,
-                    structure_options=dict(self.config.structure_options),
+                    **trigger_options,
                 )
             )
+            if trigger_decision.approved and trigger_decision.proposal is not None:
+                if instrument_spec is not None:
+                    try:
+                        quantized_proposal = quantize_trade_proposal(
+                            trigger_decision.proposal,
+                            instrument_spec,
+                            minimum_risk_reward=self.config.minimum_risk_reward,
+                        )
+                    except ValueError as error:
+                        trigger_decision = replace(
+                            trigger_decision,
+                            approved=False,
+                            proposal=None,
+                            rejection_reasons=(str(error),),
+                        )
+                    else:
+                        trigger_decision = replace(
+                            trigger_decision,
+                            proposal=quantized_proposal,
+                        )
+            decision_trace["trigger"] = {
+                "approved": trigger_decision.approved,
+                "setup_identified": trigger_decision.proposal is not None,
+                "setup": (
+                    trigger_decision.proposal.to_dict()
+                    if trigger_decision.proposal is not None
+                    else None
+                ),
+                "rejection_reasons": list(trigger_decision.rejection_reasons),
+                "kronos_edge": trigger_decision.kronos_edge,
+                "round_trip_cost": trigger_decision.round_trip_cost,
+                "net_alpha": trigger_decision.net_alpha,
+                "net_edge_threshold": trigger_decision.net_edge_threshold,
+                "macro_adjusted_confidence": trigger_decision.macro_adjusted_confidence,
+                "sigma_alpha": trigger_decision.sigma_alpha,
+                "normalized_entropy": trigger_decision.normalized_entropy,
+                "permutation_entropy": trigger_decision.permutation_entropy,
+                "efficiency_ratio": trigger_decision.efficiency_ratio,
+                "regime_label": trigger_decision.regime_label,
+            }
+            current_bar["efficiency_ratio"] = trigger_decision.efficiency_ratio
             self.audit.record(
                 "A3",
                 "trigger_decision",
@@ -372,16 +1144,20 @@ class ReplayRunner:
             )
 
             if not trigger_decision.approved or trigger_decision.proposal is None:
+                decision_trace["outcome"] = "rejected"
+                decision_trace["rejection_stage"] = "trigger"
+                decision_trace["rejection_reasons"] = list(
+                    trigger_decision.rejection_reasons
+                )
+                decision_trace["risk_gate"]["not_evaluated_reason"] = (
+                    "trigger_veto"
+                )
                 self.audit.record(
                     "A4",
-                    "risk_veto",
+                    "risk_not_evaluated",
                     {
-                        "approved": False,
-                        "rejection_reasons": [
-                            "trigger_not_approved",
-                            *trigger_decision.rejection_reasons,
-                        ],
-                        "hmac_signature": None,
+                        "reason": "A3 trigger did not approve a proposal",
+                        "a3_rejection_reasons": trigger_decision.rejection_reasons,
                     },
                     run_id=run_id,
                     decision_id=decision_id,
@@ -395,6 +1171,7 @@ class ReplayRunner:
                     decision_id=decision_id,
                     timestamp=now,
                 )
+                decision_artifacts.append(decision_trace)
                 continue
 
             while order_times and (now - order_times[0]).total_seconds() >= 60:
@@ -417,6 +1194,10 @@ class ReplayRunner:
                 now=now,
                 event_blackouts=event_blackouts,
                 portfolio_returns=tuple(float(item) for item in historical_returns),
+                data_timestamp=history.index[-1].to_pydatetime(),
+                heartbeat_timestamp=now,
+                max_data_age_seconds=self.config.max_data_age_seconds,
+                reconciliation_halted=self.oms.reconciliation_halted,
             )
             risk_decision, latency = self._timed(
                 lambda: self.risk_gate.evaluate(
@@ -429,6 +1210,23 @@ class ReplayRunner:
                     max_slippage=self.config.max_slippage,
                 )
             )
+            decision_trace["risk_gate"] = {
+                "evaluated": True,
+                "approved": risk_decision.approved,
+                "rejection_reasons": list(risk_decision.rejection_reasons),
+                "risk_amount": risk_decision.risk_amount,
+                "units": risk_decision.units,
+                "portfolio_var": risk_decision.portfolio_var,
+                "portfolio_es": risk_decision.portfolio_es,
+                "mode": risk_decision.mode.value,
+                "checks": _risk_checks(
+                    self.risk_gate,
+                    risk_context,
+                    trigger_decision.proposal,
+                    risk_decision,
+                    symbol,
+                ),
+            }
             self.audit.record(
                 "A4",
                 "risk_approval" if risk_decision.approved else "risk_veto",
@@ -438,7 +1236,23 @@ class ReplayRunner:
                 timestamp=now,
                 latency_ms=latency,
             )
+            publish_telemetry(
+                now=now,
+                portfolio_var=risk_decision.portfolio_var,
+                portfolio_es=risk_decision.portfolio_es,
+                blackout_active=macro.blackout_active,
+            )
             if not risk_decision.approved or risk_decision.approval is None:
+                decision_trace["outcome"] = "rejected"
+                decision_trace["rejection_stage"] = "risk_gate"
+                decision_trace["rejection_reasons"] = list(
+                    risk_decision.rejection_reasons
+                )
+                decision_trace["approval"] = {
+                    "present": False,
+                    "signature_verified": None,
+                }
+                decision_artifacts.append(decision_trace)
                 self.audit.record(
                     "A5",
                     "order_not_submitted",
@@ -449,12 +1263,47 @@ class ReplayRunner:
                 )
                 continue
 
+            approval_verified = self.risk_gate.verify_approval(
+                risk_decision.approval,
+                now=now,
+            )
+            decision_trace["approval"] = {
+                "present": True,
+                "signature_verified": approval_verified,
+                "side": risk_decision.approval.side,
+                "units": risk_decision.approval.units,
+                "entry_price": risk_decision.approval.entry_price,
+                "stop": risk_decision.approval.stop,
+                "target": risk_decision.approval.target,
+                "expires_at": risk_decision.approval.expires_at.isoformat(),
+            }
             order_times.append(now)
             try:
                 order, latency = self._timed(
                     lambda: self.oms.submit(risk_decision.approval, now=now)
                 )
             except Exception as error:
+                if self.oms.kill_switch_active:
+                    decision_trace["outcome"] = "rejected"
+                    decision_trace["rejection_stage"] = "execution"
+                    decision_trace["rejection_reasons"] = [
+                        "operator_kill_switch",
+                        f"{type(error).__name__}: {error}",
+                    ]
+                    decision_artifacts.append(decision_trace)
+                    halted_by_kill_switch = True
+                    self.audit.record(
+                        "A6",
+                        "replay_halted_by_operator_kill_switch",
+                        {
+                            "reason": "operator_kill_switch",
+                            "submission_error": type(error).__name__,
+                        },
+                        run_id=run_id,
+                        decision_id=decision_id,
+                        timestamp=now,
+                    )
+                    break
                 self.audit.record(
                     "A5",
                     "order_submission_error",
@@ -474,10 +1323,47 @@ class ReplayRunner:
                 timestamp=now,
                 latency_ms=latency,
             )
-            if order.state is not OrderState.FILLED or order.average_fill_price is None:
+            decision_trace["execution"] = {
+                "state": order.state.value,
+                "order_id": order.order_id,
+                "side": order.side,
+                "units": order.units,
+                "filled_units": order.filled_units,
+                "average_fill_price": order.average_fill_price,
+                "stop_loss": order.stop_loss,
+                "take_profit": order.take_profit,
+                "fill": None,
+            }
+            if order.filled_units <= 0 or order.average_fill_price is None:
+                decision_trace["outcome"] = "unfilled"
+                decision_trace["execution"]["rejection_reason"] = (
+                    f"order_state_{order.state.value.lower()}"
+                )
+                decision_artifacts.append(decision_trace)
                 continue
 
-            fill_price = order.average_fill_price
+            average_fill_price = float(order.average_fill_price)
+            fill_price = quantize_price(
+                average_fill_price,
+                instrument_spec,
+                order.side,
+            )
+            decision_trace["execution"]["fill"] = {
+                "units": order.filled_units,
+                "average_fill_price": fill_price,
+                "timestamp": now.isoformat(),
+            }
+            current_bar["stop_loss"] = order.stop_loss
+            current_bar["take_profit"] = order.take_profit
+            current_bar["markers"].append(
+                {
+                    "kind": "entry",
+                    "decision_id": decision_id,
+                    "side": order.side,
+                    "price": fill_price,
+                    "reason": None,
+                }
+            )
             self.audit.record(
                 "A5",
                 "fill",
@@ -499,26 +1385,74 @@ class ReplayRunner:
                 timestamp=now,
             )
             slippages.append(slip_event.payload["absolute_slippage"])
-            exit_price, exit_index = self._simulate_exit(
-                future,
+            managed_position = exit_supervisor.open_position(
                 side=order.side,
-                stop=order.stop_loss,
-                target=order.take_profit,
+                entry_price=fill_price,
+                units=order.filled_units,
+                stop_price=order.stop_loss,
+                target_price=order.take_profit,
+                instrument_spec=instrument_spec,
             )
-            adverse_exit_slippage = (
-                self.config.exit_slippage_per_unit
-                if order.side == "short"
-                else -self.config.exit_slippage_per_unit
-            )
-            realized_exit_price = exit_price + adverse_exit_slippage
             side_multiplier = 1.0 if order.side == "long" else -1.0
-            gross_pnl = (
-                (realized_exit_price - fill_price)
-                * side_multiplier
-                * order.units
-                * self.config.contract_value
-            )
-            fees = 2 * self.config.commission_per_unit * order.units
+            contract_multiplier = float(instrument_spec.contract_multiplier)
+            exit_actions = []
+            exit_timestamps = []
+            gross_pnl = 0.0
+            for exit_index, (_, exit_bar) in enumerate(future.iterrows()):
+                bar_end = cursor + exit_index + 1
+                recent_bars = frame.iloc[max(0, bar_end - 20) : bar_end]
+                actions = exit_supervisor.on_bar(
+                    managed_position,
+                    exit_bar,
+                    recent_bars=recent_bars,
+                    fee_per_side_per_unit=self.config.commission_per_unit,
+                )
+                for action in actions:
+                    realized_exit_price = (
+                        action.collar_low
+                        if action.side == "sell"
+                        else action.collar_high
+                    )
+                    gross_pnl += (
+                        (realized_exit_price - fill_price)
+                        * side_multiplier
+                        * action.units
+                        * self.config.contract_value
+                        * contract_multiplier
+                    )
+                    exit_actions.append((action, realized_exit_price))
+                    exit_timestamps.append(future.index[exit_index])
+                    exit_bar_artifact = bar_artifacts[bar_end - 1]
+                    exit_bar_artifact["markers"].append(
+                        {
+                            "kind": (
+                                "exit" if action.is_final else "partial_exit"
+                            ),
+                            "decision_id": decision_id,
+                            "side": action.side,
+                            "price": realized_exit_price,
+                            "reason": action.reason,
+                        }
+                    )
+                    self.audit.record(
+                        "A6",
+                        "exit_order_generated",
+                        {
+                            **asdict(action),
+                            "simulated_fill_price": realized_exit_price,
+                        },
+                        run_id=run_id,
+                        decision_id=decision_id,
+                        timestamp=future.index[exit_index],
+                    )
+                if managed_position.closed:
+                    break
+            if not exit_actions or not exit_actions[-1][0].is_final:
+                raise RuntimeError(
+                    f"Exit supervisor left {decision_id} open at replay horizon"
+                )
+            final_exit, realized_exit_price = exit_actions[-1]
+            fees = 2 * self.config.commission_per_unit * order.filled_units
             pnl = gross_pnl - fees
             return_fraction = pnl / equity
             equity_before = equity
@@ -528,35 +1462,86 @@ class ReplayRunner:
                 daily_pnl_by_date.get(now.date(), 0.0) + pnl
             )
             closed_returns.append(return_fraction)
+            tca_record = tca_tracker.record(
+                symbol=symbol,
+                decision_id=decision_id,
+                side=order.side,
+                decision_price=float(history["close"].iloc[-1]),
+                arrival_price=risk_decision.approval.entry_price,
+                target_qty=order.units,
+                filled_qty=order.filled_units,
+                avg_fill_price=average_fill_price,
+                explicit_fees=fees,
+                end_of_window_price=float(future["close"].iloc[-1]),
+                contract_multiplier=(
+                    self.config.contract_value * contract_multiplier
+                ),
+                post_fill_closes=tuple(
+                    float(value) for value in future["close"].iloc[1:7]
+                ),
+            )
+            self.audit.record(
+                "A6",
+                "tca_recorded",
+                asdict(tca_record),
+                run_id=run_id,
+                decision_id=decision_id,
+                timestamp=future.index[-1],
+            )
             trade = {
                 "decision_id": decision_id,
                 "symbol": symbol,
                 "side": order.side,
-                "units": order.units,
+                "units": order.filled_units,
+                "target_units": order.units,
                 "expected_fill_price": risk_decision.approval.entry_price,
                 "actual_fill_price": fill_price,
                 "exit_price": realized_exit_price,
-                "exit_timestamp": future.index[exit_index],
+                "exit_timestamp": exit_timestamps[-1],
                 "pnl": pnl,
                 "return": return_fraction,
                 "equity_before": equity_before,
                 "equity_after": equity,
-                "exit_reason": (
-                    "stop"
-                    if exit_price == order.stop_loss
-                    else "target"
-                    if exit_price == order.take_profit
-                    else "horizon_end"
-                ),
+                "exit_reason": final_exit.reason,
+                "exit_reasons": [
+                    action.reason for action, _ in exit_actions
+                ],
+                "exit_orders": [
+                    {
+                        **asdict(action),
+                        "simulated_fill_price": simulated_fill,
+                    }
+                    for action, simulated_fill in exit_actions
+                ],
+                "tca": asdict(tca_record),
             }
             trade_results.append(trade)
+            decision_trace["outcome"] = "executed"
+            decision_trace["execution"]["fill"]["expected_price"] = (
+                risk_decision.approval.entry_price
+            )
+            decision_trace["exit"] = {
+                "state": "closed",
+                "reason": final_exit.reason,
+                "price": realized_exit_price,
+                "timestamp": pd.Timestamp(exit_timestamps[-1]).isoformat(),
+                "pnl": pnl,
+                "orders": [
+                    {
+                        **asdict(action),
+                        "simulated_fill_price": simulated_fill,
+                    }
+                    for action, simulated_fill in exit_actions
+                ],
+            }
+            decision_artifacts.append(decision_trace)
             self.audit.record(
                 "A6",
                 "trade_outcome",
                 trade,
                 run_id=run_id,
                 decision_id=decision_id,
-                timestamp=future.index[exit_index],
+                timestamp=exit_timestamps[-1],
             )
             broker_position = next(
                 (
@@ -567,7 +1552,7 @@ class ReplayRunner:
                 None,
             )
             if broker_position is not None:
-                self.oms.broker.flatten_position(broker_position)
+                self.oms.flatten_position(broker_position)
                 self.oms.reconcile_once()
                 self.audit.record(
                     "A5",
@@ -578,6 +1563,11 @@ class ReplayRunner:
                     timestamp=future.index[exit_index],
                 )
 
+        if progress_callback is not None:
+            progress_callback(
+                processed_windows if halted_by_kill_switch else len(cursors),
+                len(cursors),
+            )
         report = self._performance_report(
             run_id=run_id,
             symbol=symbol,
@@ -586,10 +1576,16 @@ class ReplayRunner:
             trades=trade_results,
             returns=closed_returns,
             slippages=slippages,
+            tca_records=tca_tracker.records,
             approved_count=approved_count,
-            bars_processed=max(0, final_cursor - self.config.lookback),
+            bars_processed=processed_windows,
             periods_per_year=self.config.periods_per_year,
+            artifacts={
+                "bars": bar_artifacts,
+                "decisions": decision_artifacts,
+            },
         )
+        report["halted_by_kill_switch"] = halted_by_kill_switch
         self.audit.record(
             "A6",
             "replay_completed",
@@ -608,23 +1604,6 @@ class ReplayRunner:
         return result, (time.perf_counter_ns() - started) / 1_000_000
 
     @staticmethod
-    def _simulate_exit(
-        future: pd.DataFrame,
-        *,
-        side: str,
-        stop: float,
-        target: float,
-    ) -> tuple[float, int]:
-        for index, (_, bar) in enumerate(future.iterrows()):
-            stop_hit = bar["low"] <= stop if side == "long" else bar["high"] >= stop
-            target_hit = bar["high"] >= target if side == "long" else bar["low"] <= target
-            if stop_hit:
-                return float(stop), index
-            if target_hit:
-                return float(target), index
-        return float(future["close"].iloc[-1]), len(future) - 1
-
-    @staticmethod
     def _performance_report(
         *,
         run_id: str,
@@ -634,10 +1613,12 @@ class ReplayRunner:
         trades: list[dict[str, Any]],
         returns: list[float],
         slippages: list[float],
+        tca_records: Iterable[TradeTCARecord | Mapping[str, Any]] = (),
         approved_count: int,
         bars_processed: int,
         periods_per_year: int = 252,
-    ) -> dict[str, Any]:
+        artifacts: Mapping[str, Any] | None = None,
+    ) -> ReplayResult:
         pnls = np.asarray([trade["pnl"] for trade in trades], dtype=float)
         gains = float(pnls[pnls > 0].sum()) if pnls.size else 0.0
         losses = float(-pnls[pnls < 0].sum()) if pnls.size else 0.0
@@ -658,35 +1639,39 @@ class ReplayRunner:
         )
         running_max = np.maximum.accumulate(equity_curve)
         drawdowns = equity_curve / running_max - 1
-        return {
-            "run_id": run_id,
-            "symbol": symbol,
-            "bars_processed": bars_processed,
-            "trades": len(trades),
-            "approved_orders": approved_count,
-            "win_rate": (
-                float(np.count_nonzero(pnls > 0) / pnls.size)
-                if pnls.size
-                else 0.0
-            ),
-            "profit_factor": gains / losses if losses > 0 else None,
-            "sharpe_ratio": sharpe,
-            "maximum_drawdown": float(drawdowns.min()) if drawdowns.size else 0.0,
-            "average_slippage": (
-                float(np.mean(slippages)) if slippages else 0.0
-            ),
-            "total_slippage": float(np.sum(slippages)) if slippages else 0.0,
-            "gross_profit": gains,
-            "gross_loss": losses,
-            "net_pnl": final_equity - initial_equity,
-            "initial_equity": initial_equity,
-            "final_equity": final_equity,
-            "periods_per_year": periods_per_year,
-            "trade_results": trades,
-        }
+        return ReplayResult(
+            {
+                "run_id": run_id,
+                "symbol": symbol,
+                "bars_processed": bars_processed,
+                "trades": len(trades),
+                "approved_orders": approved_count,
+                "win_rate": (
+                    float(np.count_nonzero(pnls > 0) / pnls.size)
+                    if pnls.size
+                    else 0.0
+                ),
+                "profit_factor": gains / losses if losses > 0 else None,
+                "sharpe_ratio": sharpe,
+                "maximum_drawdown": (
+                    float(drawdowns.min()) if drawdowns.size else 0.0
+                ),
+                "average_slippage": float(np.mean(slippages)) if slippages else 0.0,
+                "total_slippage": float(np.sum(slippages)) if slippages else 0.0,
+                "tca_metrics": TCATracker.aggregate_records(tca_records),
+                "gross_profit": gains,
+                "gross_loss": losses,
+                "net_pnl": final_equity - initial_equity,
+                "initial_equity": initial_equity,
+                "final_equity": final_equity,
+                "periods_per_year": periods_per_year,
+                "trade_results": trades,
+            },
+            artifacts=artifacts,
+        )
 
     @staticmethod
-    def _combine_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    def _combine_reports(reports: list[dict[str, Any]]) -> ReplayResult:
         if not reports:
             raise ValueError("At least one replay report is required")
         source_trades = [
@@ -714,11 +1699,37 @@ class ReplayRunner:
                 abs(trade["actual_fill_price"] - trade["expected_fill_price"])
                 for trade in trades
             ],
+            tca_records=[
+                trade["tca"]
+                for trade in trades
+                if isinstance(trade.get("tca"), Mapping)
+            ],
             approved_count=sum(report["approved_orders"] for report in reports),
             bars_processed=sum(report["bars_processed"] for report in reports),
             periods_per_year=reports[0]["periods_per_year"],
+            artifacts={
+                "bars": [
+                    bar
+                    for report in reports
+                    for bar in getattr(report, "artifacts", {}).get("bars", [])
+                ],
+                "decisions": [
+                    decision
+                    for report in reports
+                    for decision in getattr(report, "artifacts", {}).get(
+                        "decisions",
+                        [],
+                    )
+                ],
+            },
         )
         return combined
 
 
-__all__ = ["ReplayConfig", "ReplayRunner", "load_market_data"]
+__all__ = [
+    "ReplayConfig",
+    "ReplayResult",
+    "ReplayRunner",
+    "get_soak_cycle_provider",
+    "load_market_data",
+]
