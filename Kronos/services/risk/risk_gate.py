@@ -67,6 +67,7 @@ class RiskContext:
     heartbeat_timestamp: datetime | str | None = None
     max_data_age_seconds: float = 300.0
     reconciliation_halted: bool = False
+    open_position_risk: float = 0.0
 
 
 class RiskMode(str, Enum):
@@ -282,6 +283,7 @@ class RiskGate:
             "daily_pnl": context.daily_pnl,
             "peak_equity": context.peak_equity,
             "reference_price": context.reference_price,
+            "open_position_risk": context.open_position_risk,
             "risk_pct": risk_pct,
             "contract_value": contract_value,
             "max_slippage": max_slippage,
@@ -289,6 +291,8 @@ class RiskGate:
         for name, value in numeric.items():
             if not math.isfinite(value):
                 raise ValueError(f"{name} must be finite")
+        if context.open_position_risk < 0:
+            raise ValueError("open_position_risk must be non-negative")
         if context.equity <= 0 or context.peak_equity <= 0:
             raise ValueError("equity and peak_equity must be positive")
         if context.reference_price <= 0 or contract_value <= 0:
@@ -525,7 +529,11 @@ class RiskGate:
         var = float(np.quantile(losses, self.limits.var_confidence, method="higher"))
         tail_losses = losses[losses >= var]
         es = float(np.mean(tail_losses))
-        return max(0.0, var) + proposed_loss, max(0.0, es) + proposed_loss
+        cumulative_risk = context.open_position_risk + proposed_loss
+        return (
+            max(0.0, var) + cumulative_risk,
+            max(0.0, es) + cumulative_risk,
+        )
 
     @staticmethod
     def _freshness_reasons(context: RiskContext, now: datetime) -> list[str]:

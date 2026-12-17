@@ -9,11 +9,14 @@ import math
 import os
 import socket
 import time
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
+
+import pandas as pd
 
 from services.execution.oms import (
     BrokerAdapter,
@@ -37,6 +40,15 @@ _OANDA_SYMBOLS = {"EUR/USD": "EUR_USD", "XAU/USD": "XAU_USD"}
 _OANDA_REVERSE_SYMBOLS = {value: key for key, value in _OANDA_SYMBOLS.items()}
 _BINANCE_SYMBOLS = {"BTC/USDT": "BTCUSDT"}
 _BINANCE_REVERSE_SYMBOLS = {value: key for key, value in _BINANCE_SYMBOLS.items()}
+_OANDA_GRANULARITIES = {
+    "1m": "M1",
+    "5m": "M5",
+    "15m": "M15",
+    "30m": "M30",
+    "1h": "H1",
+    "4h": "H4",
+    "1d": "D",
+}
 
 
 class BrokerHTTPError(RuntimeError):
@@ -106,7 +118,7 @@ def _order_state(status: Any) -> OrderState:
     }.get(normalized, OrderState.UNKNOWN)
 
 
-class _UrllibAdapter(BrokerAdapter):
+class _UrllibTransport:
     def __init__(
         self,
         *,
@@ -207,6 +219,157 @@ class _UrllibAdapter(BrokerAdapter):
             method=method.upper(),
         )
         return self._send(request, order_submission=order_submission)
+
+
+class OandaPracticeCandleFeed(_UrllibTransport):
+    """Fetch completed OANDA practice candles through an injectable transport."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        base_url: str = "https://api-fxpractice.oanda.com/v3",
+        transport: Transport | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        active_token = token if token is not None else os.environ.get(
+            "OANDA_PRACTICE_TOKEN"
+        )
+        if (
+            not isinstance(active_token, str)
+            or not active_token
+            or "\r" in active_token
+            or "\n" in active_token
+        ):
+            raise ValueError("OANDA_PRACTICE_TOKEN is required")
+        endpoint = _validate_endpoint(
+            base_url,
+            live_hosts={"api-fxtrade.oanda.com"},
+            allow_live=False,
+        )
+        self._headers = {
+            "Authorization": f"Bearer {active_token}",
+            "Accept-Datetime-Format": "RFC3339",
+        }
+        super().__init__(
+            base_url=endpoint,
+            transport=transport,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def fetch_closed_bars(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int,
+        *,
+        now: datetime | None = None,
+    ) -> pd.DataFrame:
+        instrument = _OANDA_SYMBOLS.get(symbol)
+        granularity = _OANDA_GRANULARITIES.get(timeframe.lower())
+        if instrument is None or granularity is None:
+            raise ValueError("Unsupported OANDA symbol or candle timeframe")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        response = self._request(
+            "GET",
+            f"instruments/{instrument}/candles",
+            headers=self._headers,
+            query=urlencode(
+                {"granularity": granularity, "count": limit, "price": "M"}
+            ),
+        )
+        rows = []
+        for candle in response.get("candles", []):
+            if not isinstance(candle, Mapping) or not candle.get("complete", False):
+                continue
+            midpoint = candle.get("mid")
+            if not isinstance(midpoint, Mapping):
+                continue
+            rows.append(
+                {
+                    "timestamp": candle["time"],
+                    "open": float(midpoint["o"]),
+                    "high": float(midpoint["h"]),
+                    "low": float(midpoint["l"]),
+                    "close": float(midpoint["c"]),
+                    "volume": float(candle["volume"]),
+                }
+            )
+        return pd.DataFrame(rows)
+
+
+class BinanceTestnetKlineFeed(_UrllibTransport):
+    """Fetch completed Binance Spot testnet klines with injectable HTTP transport."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "https://testnet.binance.vision/api",
+        transport: Transport | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        endpoint = _validate_endpoint(
+            base_url,
+            live_hosts={"api.binance.com"},
+            allow_live=False,
+        )
+        super().__init__(
+            base_url=endpoint,
+            transport=transport,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def fetch_closed_bars(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int,
+        *,
+        now: datetime | None = None,
+    ) -> pd.DataFrame:
+        market_symbol = _BINANCE_SYMBOLS.get(symbol)
+        if market_symbol is None or timeframe.lower() not in _OANDA_GRANULARITIES:
+            raise ValueError("Unsupported Binance testnet symbol or candle timeframe")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        current = now or datetime.now(timezone.utc)
+        current_ms = int(current.timestamp() * 1000)
+        response = self._request(
+            "GET",
+            "v3/klines",
+            query=urlencode(
+                {
+                    "symbol": market_symbol,
+                    "interval": timeframe.lower(),
+                    "limit": limit,
+                }
+            ),
+        )
+        rows = []
+        for candle in response:
+            if not isinstance(candle, (list, tuple)) or len(candle) < 7:
+                raise RuntimeError("Binance returned a malformed kline")
+            if int(candle[6]) > current_ms:
+                continue
+            rows.append(
+                {
+                    "timestamp": datetime.fromtimestamp(
+                        int(candle[0]) / 1000,
+                        tz=timezone.utc,
+                    ),
+                    "open": float(candle[1]),
+                    "high": float(candle[2]),
+                    "low": float(candle[3]),
+                    "close": float(candle[4]),
+                    "volume": float(candle[5]),
+                }
+            )
+        return pd.DataFrame(rows)
+
+
+class _UrllibAdapter(_UrllibTransport, BrokerAdapter):
+    """BrokerAdapter implementation base using the shared urllib transport."""
 
 
 class OandaPracticeBrokerAdapter(_UrllibAdapter):
@@ -793,6 +956,8 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
 
 __all__ = [
     "BinanceTestnetBrokerAdapter",
+    "BinanceTestnetKlineFeed",
     "BrokerHTTPError",
     "OandaPracticeBrokerAdapter",
+    "OandaPracticeCandleFeed",
 ]

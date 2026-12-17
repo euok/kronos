@@ -225,6 +225,18 @@ class ExitSupervisor:
             self._update_trailing_stop(position, recent_bars)
         return tuple(actions)
 
+    def force_close(
+        self,
+        position: ManagedPosition,
+        reference_price: float,
+    ) -> ExitOrder:
+        """Close a remaining position at a replay boundary with a protected order."""
+        if position.closed:
+            raise ValueError("Cannot force-close an already closed position")
+        if not math.isfinite(reference_price) or reference_price <= 0:
+            raise ValueError("reference_price must be finite and positive")
+        return self._close_all(position, reference_price, "TIME_DECAY")
+
     def _close_partial(
         self,
         position: ManagedPosition,

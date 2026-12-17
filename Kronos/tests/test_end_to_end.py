@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -234,6 +234,85 @@ def test_end_to_end_replay_audits_each_component_and_reports_performance(tmp_pat
         assert oms.positions == ()
     finally:
         oms.shutdown()
+
+
+def test_replay_realizes_pnl_only_on_the_actual_exit_bar(tmp_path, monkeypatch):
+    runner, oms, _, _ = make_runner(tmp_path / "sequential-exits.jsonl")
+    observed_contexts = []
+    evaluate = runner.risk_gate.evaluate
+
+    def capture_context(proposal, context, **kwargs):
+        observed_contexts.append(context)
+        return evaluate(proposal, context, **kwargs)
+
+    monkeypatch.setattr(runner.risk_gate, "evaluate", capture_context)
+    try:
+        report = runner.run(market_data(8), symbol="TEST", seed=91)
+    finally:
+        oms.shutdown()
+
+    by_timestamp = {
+        pd.Timestamp(context.now): context for context in observed_contexts
+    }
+    timestamps = pd.date_range(
+        "2020-01-02", periods=8, freq="D", tz="UTC"
+    )
+    entry_bar = timestamps[3]
+    next_bar = timestamps[4]
+    exit_bar = timestamps[5]
+
+    assert by_timestamp[next_bar].open_positions == 1
+    assert by_timestamp[next_bar].open_position_risk > 0
+    assert by_timestamp[next_bar].equity == pytest.approx(100_000)
+    assert by_timestamp[next_bar].daily_pnl == pytest.approx(0)
+    assert by_timestamp[exit_bar].equity > 100_000
+    assert by_timestamp[exit_bar].daily_pnl > 0
+    first_trade = next(
+        trade for trade in report["trade_results"]
+        if trade["decision_id"].endswith(":3")
+    )
+    assert pd.Timestamp(first_trade["exit_timestamp"]) == exit_bar
+    assert pd.Timestamp(first_trade["exit_timestamp"]) > entry_bar
+
+
+def test_overlapping_replay_signals_see_active_position_risk(
+    tmp_path,
+    monkeypatch,
+):
+    runner, oms, _, _ = make_runner(tmp_path / "overlapping-risk.jsonl")
+    runner.config = replace(
+        runner.config,
+        pred_len=4,
+        max_hold_bars=4,
+    )
+    observed_contexts = []
+    evaluate = runner.risk_gate.evaluate
+
+    def capture_context(proposal, context, **kwargs):
+        observed_contexts.append(context)
+        return evaluate(proposal, context, **kwargs)
+
+    monkeypatch.setattr(runner.risk_gate, "evaluate", capture_context)
+    try:
+        runner.run(market_data(10), symbol="TEST", seed=92)
+    finally:
+        oms.shutdown()
+
+    contexts_by_bar = {
+        pd.Timestamp(context.now): context for context in observed_contexts
+    }
+    data_index = pd.date_range(
+        "2020-01-02", periods=10, freq="D", tz="UTC"
+    )
+    assert contexts_by_bar[data_index[4]].open_positions == 1
+    assert contexts_by_bar[data_index[5]].open_positions == 2
+    assert contexts_by_bar[data_index[6]].open_positions == 3
+    assert (
+        contexts_by_bar[data_index[6]].open_position_risk
+        > contexts_by_bar[data_index[5]].open_position_risk
+        > contexts_by_bar[data_index[4]].open_position_risk
+        > 0
+    )
 
 
 def test_replay_stride_evaluates_only_matching_windows(tmp_path):

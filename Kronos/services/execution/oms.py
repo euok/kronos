@@ -320,6 +320,18 @@ class MockBroker(BrokerAdapter):
                 abs(signed_units),
             )
 
+    def apply_exit_fill(self, symbol: str, side: str, units: float) -> None:
+        """Apply a replay exit fill to the net broker position."""
+        if side not in {"long", "short"}:
+            raise ValueError("side must be 'long' or 'short'")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("symbol must be non-empty")
+        if not math.isfinite(units) or units <= 0:
+            raise ValueError("Exit fill units must be finite and positive")
+        with self._lock:
+            exit_side = "short" if side == "long" else "long"
+            self._apply_position_fill(exit_side, symbol, units)
+
 
 class OrderManagementSystem:
     """Submit only signed risk approvals and reconcile against broker truth."""
@@ -560,12 +572,13 @@ class OrderManagementSystem:
         """Synchronize against broker truth and latch on any divergence or error."""
         try:
             with self._lock:
+                broker_positions = self.broker.list_positions()
                 broker_order_list = self.broker.list_orders()
                 broker_orders = {order.order_id: order for order in broker_order_list}
                 if len(broker_orders) != len(broker_order_list):
                     raise RuntimeError("Broker returned duplicate order identifiers")
-                broker_positions = self.broker.list_positions()
                 local_before = self._positions
+                expected_position_units = self._signed_position_units(local_before)
                 updates = []
                 divergences = []
                 for order_id, local_order in tuple(self._orders.items()):
@@ -620,9 +633,23 @@ class OrderManagementSystem:
                     ):
                         divergences.append(f"local_order_state_diverged:{order_id}")
                     if updated.filled_units > local_order.filled_units:
+                        self._add_position_fill(
+                            expected_position_units,
+                            updated.side,
+                            updated.symbol,
+                            updated.filled_units - local_order.filled_units,
+                        )
                         self.conduct_guard.record_fill(
                             order_id,
                             updated.filled_units - local_order.filled_units,
+                        )
+                    elif updated.filled_units < local_order.filled_units and not math.isclose(
+                        updated.filled_units,
+                        local_order.filled_units,
+                        rel_tol=1e-12,
+                    ):
+                        divergences.append(
+                            f"local_order_fill_quantity_regressed:{order_id}"
                         )
                     if updated != local_order:
                         self._orders[order_id] = updated
@@ -663,6 +690,12 @@ class OrderManagementSystem:
                         broker_order.decision_id,
                         broker_order,
                     )
+                    self._add_position_fill(
+                        expected_position_units,
+                        tracked_order.side,
+                        tracked_order.symbol,
+                        tracked_order.filled_units,
+                    )
                     self._orders[order_id] = tracked_order
                     self._decision_ids[broker_order.decision_id] = order_id
                     self.conduct_guard.register_order(order_id)
@@ -673,13 +706,23 @@ class OrderManagementSystem:
                         )
                     updates.append(order_id)
 
-                positions_match = (
-                    self._position_key(local_before)
-                    == self._position_key(broker_positions)
-                    and not any(
-                        order.state is OrderState.UNKNOWN
-                        for order in self._orders.values()
+                expected_positions = self._positions_from_signed_units(
+                    expected_position_units
+                )
+                expected_signed = self._signed_position_units(expected_positions)
+                broker_signed = self._signed_position_units(broker_positions)
+                symbols = set(expected_signed) | set(broker_signed)
+                positions_match = all(
+                    math.isclose(
+                        expected_signed.get(symbol, 0.0),
+                        broker_signed.get(symbol, 0.0),
+                        rel_tol=1e-12,
+                        abs_tol=1e-12,
                     )
+                    for symbol in symbols
+                ) and not any(
+                    order.state is OrderState.UNKNOWN
+                    for order in self._orders.values()
                 )
                 if not positions_match:
                     divergences.append("position_snapshot_mismatch")
@@ -689,7 +732,7 @@ class OrderManagementSystem:
                     self._last_reconciliation_error = None
                 result = ReconciliationResult(
                     positions_match=positions_match,
-                    local_positions=local_before,
+                    local_positions=expected_positions,
                     broker_positions=broker_positions,
                     updated_order_ids=tuple(updates),
                     orders_match=not divergences or not any(
@@ -743,6 +786,26 @@ class OrderManagementSystem:
                 self._positions = self.broker.list_positions()
             except Exception as error:
                 reason = f"position_flatten_failed: {type(error).__name__}: {error}"
+                self._latch_reconciliation_halt(reason)
+                self._last_reconciliation_error = reason
+                raise
+
+    def apply_replay_exit_fill(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        units: float,
+    ) -> None:
+        """Apply a simulated exit fill through the replay-only mock broker."""
+        if not isinstance(self.broker, MockBroker):
+            raise TypeError("Replay exit fills require MockBroker")
+        with self._lock:
+            try:
+                self.broker.apply_exit_fill(symbol, side, units)
+                self._positions = self.broker.list_positions()
+            except Exception as error:
+                reason = f"position_exit_failed: {type(error).__name__}: {error}"
                 self._latch_reconciliation_halt(reason)
                 self._last_reconciliation_error = reason
                 raise
@@ -865,8 +928,46 @@ class OrderManagementSystem:
         )
 
     @staticmethod
-    def _position_key(positions: Iterable[BrokerPosition]) -> tuple[tuple[str, str, float], ...]:
-        return tuple(sorted((p.symbol, p.side, p.units) for p in positions))
+    def _signed_position_units(
+        positions: Iterable[BrokerPosition],
+    ) -> dict[str, float]:
+        signed_units: dict[str, float] = {}
+        for position in positions:
+            if (
+                not isinstance(position.units, (int, float))
+                or not math.isfinite(position.units)
+                or position.units < 0
+                or position.side not in {"long", "short"}
+            ):
+                raise ValueError(f"Invalid broker position for {position.symbol}")
+            units = position.units if position.side == "long" else -position.units
+            signed_units[position.symbol] = signed_units.get(position.symbol, 0.0) + units
+        return signed_units
+
+    @staticmethod
+    def _add_position_fill(
+        positions: dict[str, float],
+        side: str,
+        symbol: str,
+        units: float,
+    ) -> None:
+        positions[symbol] = positions.get(symbol, 0.0) + (
+            units if side == "long" else -units
+        )
+
+    @staticmethod
+    def _positions_from_signed_units(
+        positions: dict[str, float],
+    ) -> tuple[BrokerPosition, ...]:
+        return tuple(
+            BrokerPosition(
+                symbol=symbol,
+                side="long" if units > 0 else "short",
+                units=abs(units),
+            )
+            for symbol, units in sorted(positions.items())
+            if not math.isclose(units, 0.0, abs_tol=1e-12)
+        )
 
     @staticmethod
     def _valid_state_transition(previous: OrderState, current: OrderState) -> bool:

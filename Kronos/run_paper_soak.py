@@ -34,6 +34,11 @@ from services.execution.oms import (
     OrderState,
 )
 from services.execution.watchdog import DeadManWatchdog
+from services.forecaster_service import KronosForecaster
+from services.replay.replay_runner import (
+    get_live_cycle_provider,
+    get_soak_cycle_provider,
+)
 from services.risk.risk_gate import RiskGate, RiskLimits
 from services.tca import TCATracker
 
@@ -373,6 +378,7 @@ class PaperSoakSupervisor:
                 "market_bar": self._market_bar(),
                 "pred_len": self._last_cycle.get("pred_len"),
                 "alpha_forecast": self._last_cycle.get("alpha_forecast"),
+                "feed_status": self._last_cycle.get("feed_status", []),
             },
             run_id=self.run_id,
         )
@@ -458,6 +464,7 @@ class PaperSoakSupervisor:
                 "recent_signal_rejections",
                 [],
             ),
+            "feed_status": self._last_cycle.get("feed_status", []),
         }
         return {
             "schema_version": 1,
@@ -518,7 +525,39 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--audit-file", type=Path, default=DEFAULT_AUDIT_FILE)
     parser.add_argument(
         "--cycle-provider",
-        help="Optional strategy factory as module:callable; without it the runner is monitor-only",
+        help="Optional custom strategy factory as module:callable",
+    )
+    parser.add_argument(
+        "--cycle-mode",
+        choices=("monitor", "historical", "live"),
+        default="monitor",
+        help="Built-in cycle mode; a custom --cycle-provider takes precedence only in monitor mode",
+    )
+    parser.add_argument(
+        "--data",
+        type=Path,
+        help="Optional historical OHLCV CSV for --cycle-mode historical",
+    )
+    parser.add_argument(
+        "--market-feed",
+        choices=("oanda_practice", "binance_testnet"),
+        help="Live candle source (defaults to the selected non-mock broker)",
+    )
+    parser.add_argument("--timeframe", default="1m")
+    parser.add_argument("--lookback", type=int, default=400)
+    parser.add_argument("--pred-len", type=int, default=1)
+    parser.add_argument("--n-paths", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--spread-bps", type=float, default=1.0)
+    parser.add_argument("--slippage-bps", type=float, default=1.0)
+    parser.add_argument("--max-slippage-bps", type=float, default=5.0)
+    parser.add_argument("--max-spread-bps", type=float, default=10.0)
+    parser.add_argument("--commission-per-unit", type=float, default=0.005)
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--model", default="NeoQuasar/Kronos-small")
+    parser.add_argument(
+        "--tokenizer",
+        default="NeoQuasar/Kronos-Tokenizer-base",
     )
     parser.add_argument(
         "--risk-secret-env",
@@ -583,6 +622,28 @@ def _load_cycle_provider(
     return provider
 
 
+def _build_live_forecaster(args: argparse.Namespace) -> KronosForecaster:
+    from model import Kronos, KronosTokenizer
+    from run_replay import _load_pretrained_component, _resolve_device
+
+    tokenizer = _load_pretrained_component(
+        KronosTokenizer,
+        args.tokenizer,
+        "tokenizer",
+    )
+    model = _load_pretrained_component(Kronos, args.model, "model")
+    return KronosForecaster(
+        model=model,
+        tokenizer=tokenizer,
+        device=_resolve_device(args.device),
+        max_context=512,
+        n_paths=args.n_paths,
+        seed=args.seed,
+        model_identifier=args.model,
+        tokenizer_identifier=args.tokenizer,
+    )
+
+
 def build_supervisor(args: argparse.Namespace) -> PaperSoakSupervisor:
     secret = _load_risk_secret(
         args.risk_secret_env,
@@ -613,13 +674,53 @@ def build_supervisor(args: argparse.Namespace) -> PaperSoakSupervisor:
     oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
     audit_service = AuditService(args.audit_file)
     try:
-        cycle_runner = _load_cycle_provider(
-            args.cycle_provider,
-            oms=oms,
-            risk_gate=risk_gate,
-            audit_service=audit_service,
-            symbols=symbols,
-        )
+        if args.cycle_provider is not None:
+            if args.cycle_mode != "monitor":
+                raise ValueError(
+                    "--cycle-provider cannot be combined with a non-monitor --cycle-mode"
+                )
+            cycle_runner = _load_cycle_provider(
+                args.cycle_provider,
+                oms=oms,
+                risk_gate=risk_gate,
+                audit_service=audit_service,
+                symbols=symbols,
+            )
+        elif args.cycle_mode == "historical":
+            cycle_runner = get_soak_cycle_provider(
+                oms=oms,
+                risk_gate=risk_gate,
+                audit_service=audit_service,
+                symbols=symbols,
+                data_source=args.data,
+                seed=args.seed,
+                pred_len=args.pred_len,
+            )
+        elif args.cycle_mode == "live":
+            feed_name = args.market_feed or (
+                "binance_testnet"
+                if args.broker == "binance_testnet"
+                else "oanda_practice"
+            )
+            cycle_runner = get_live_cycle_provider(
+                oms=oms,
+                risk_gate=risk_gate,
+                audit_service=audit_service,
+                symbols=symbols,
+                forecaster=_build_live_forecaster(args),
+                market_feed=feed_name,
+                timeframe=args.timeframe,
+                lookback=args.lookback,
+                pred_len=args.pred_len,
+                seed=args.seed,
+                spread_bps=args.spread_bps,
+                slippage_bps=args.slippage_bps,
+                max_slippage_bps=args.max_slippage_bps,
+                max_spread_bps=args.max_spread_bps,
+                commission_per_unit=args.commission_per_unit,
+            )
+        else:
+            cycle_runner = None
         return PaperSoakSupervisor(
             oms=oms,
             risk_gate=risk_gate,
@@ -631,6 +732,7 @@ def build_supervisor(args: argparse.Namespace) -> PaperSoakSupervisor:
             poll_seconds=args.poll_seconds,
             state_file=args.state_file,
             kill_switch_file=args.kill_switch_file,
+            exit_supervisor=ExitSupervisor(max_hold_bars=120),
         )
     except Exception:
         oms.shutdown()

@@ -107,6 +107,25 @@ def test_risk_gate_sizes_positions_from_stop_distance_and_signs_approval():
     assert risk_gate.verify_approval(result.approval, now=NOW)
 
 
+def test_risk_gate_includes_existing_open_position_risk_in_var_and_es():
+    risk_gate = gate(
+        limits=RiskLimits(
+            max_var_pct_equity=0.01,
+            max_es_pct_equity=0.02,
+        )
+    )
+
+    baseline = approve(risk_gate)
+    with_open_risk = approve(
+        risk_gate,
+        context_data=context(open_position_risk=800.0),
+    )
+
+    assert baseline.approved
+    assert not with_open_risk.approved
+    assert "portfolio_var_limit_exceeded" in with_open_risk.rejection_reasons
+
+
 def test_hmac_approval_is_bound_to_secret_fields_and_expiry():
     risk_gate = gate()
     result = approve(risk_gate)
@@ -395,19 +414,97 @@ def test_oms_reconciles_partial_and_full_fills_from_broker_truth():
         broker.fill_order(order.order_id, order.units / 2)
 
         partial = oms.reconcile_once()
-        assert partial.positions_match is False
-        assert oms.reconciliation_halted
+        assert partial.positions_match is True
+        assert not oms.reconciliation_halted
         assert oms.orders[0].state is OrderState.PARTIAL
         assert oms.positions[0].units == pytest.approx(order.units / 2)
 
         broker.fill_order(order.order_id, order.units / 2)
         filled = oms.reconcile_once()
-        assert not filled.positions_match
+        assert filled.positions_match
+        assert not oms.reconciliation_halted
         assert oms.orders[0].state is OrderState.FILLED
         assert oms.positions[0].units == pytest.approx(order.units)
         assert oms.reconcile_once().positions_match
     finally:
         oms.shutdown()
+
+
+def test_oms_reconciles_fill_arriving_during_position_poll():
+    class FillDuringPositionPollBroker(MockBroker):
+        fill_during_position_poll = False
+        pending_order_id = None
+
+        def list_positions(self):
+            if self.fill_during_position_poll:
+                self.fill_during_position_poll = False
+                assert self.pending_order_id is not None
+                order = self._orders[self.pending_order_id]
+                self.fill_order(order.order_id, order.units / 2)
+            return super().list_positions()
+
+    risk_gate = gate()
+    broker = FillDuringPositionPollBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="async-position-poll").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        broker.pending_order_id = order.order_id
+        broker.fill_during_position_poll = True
+
+        result = oms.reconcile_once()
+
+        assert result.positions_match
+        assert result.orders_match
+        assert not result.divergences
+        assert not oms.reconciliation_halted
+        assert oms.orders[0].state is OrderState.PARTIAL
+        assert oms.positions[0].units == pytest.approx(order.units / 2)
+    finally:
+        oms.shutdown()
+
+
+def test_oms_rehydrates_child_partial_and_filled_orders_after_restart():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    first_oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    first_approval = approve(
+        risk_gate,
+        decision_id="parent:slice:0",
+    ).approval
+    second_approval = approve(
+        risk_gate,
+        decision_id="parent:slice:1",
+    ).approval
+    assert first_approval is not None
+    assert second_approval is not None
+    try:
+        partial_order = first_oms.submit(first_approval, now=NOW)
+        filled_order = first_oms.submit(second_approval, now=NOW)
+        broker.fill_order(partial_order.order_id, partial_order.units / 2)
+        broker.fill_order(filled_order.order_id, filled_order.units)
+    finally:
+        first_oms.shutdown()
+
+    restarted_oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    try:
+        result = restarted_oms.reconcile_once()
+
+        assert result.positions_match
+        assert result.orders_match
+        assert not result.divergences
+        assert not restarted_oms.reconciliation_halted
+        recovered = {order.order_id: order for order in restarted_oms.orders}
+        assert recovered[partial_order.order_id].state is OrderState.PARTIAL
+        assert recovered[filled_order.order_id].state is OrderState.FILLED
+        assert restarted_oms.positions[0].units == pytest.approx(
+            partial_order.units / 2 + filled_order.units
+        )
+        with pytest.raises(DuplicateDecisionError):
+            restarted_oms.submit(first_approval, now=NOW)
+    finally:
+        restarted_oms.shutdown()
 
 
 def test_oms_latches_on_position_mismatch_and_requires_operator_reset():
@@ -437,6 +534,31 @@ def test_oms_latches_on_position_mismatch_and_requires_operator_reset():
             "test-operator",
             "verified broker position snapshot",
         )
+    finally:
+        oms.shutdown()
+
+
+def test_oms_latches_on_unmapped_broker_order():
+    risk_gate = gate()
+    broker = MockBroker(auto_fill=False)
+    oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
+    approval = approve(risk_gate, decision_id="external-order-fixture").approval
+    assert approval is not None
+    try:
+        order = oms.submit(approval, now=NOW)
+        broker_order = broker._orders.pop(order.order_id)
+        broker._orders["unmapped-external-order"] = replace(
+            broker_order,
+            order_id="unmapped-external-order",
+            decision_id="not-an-oms-decision",
+        )
+
+        result = oms.reconcile_once()
+
+        assert not result.orders_match
+        assert not result.positions_match
+        assert "unknown_broker_order:unmapped-external-order" in result.divergences
+        assert oms.reconciliation_halted
     finally:
         oms.shutdown()
 

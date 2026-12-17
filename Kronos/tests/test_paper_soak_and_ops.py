@@ -13,8 +13,12 @@ from run_paper_soak import (
     _load_risk_secret,
     main,
 )
-from services.agents.trigger_agent import TradeProposal
+from services.agents.trigger_agent import TradeProposal, TriggerDecision
 from services.audit.audit_service import AuditService
+from services.execution.brokers import (
+    BinanceTestnetKlineFeed,
+    OandaPracticeCandleFeed,
+)
 from services.execution.oms import (
     BrokerPosition,
     InvalidApprovalError,
@@ -23,7 +27,10 @@ from services.execution.oms import (
 )
 from services.execution.exit_supervisor import ExitSupervisor
 from services.instruments import InstrumentSpec, register_replay_instrument
-from services.replay.replay_runner import get_soak_cycle_provider
+from services.replay.replay_runner import (
+    get_live_cycle_provider,
+    get_soak_cycle_provider,
+)
 from services.risk.risk_gate import RiskContext, RiskGate, RiskLimits
 from services.tca import TCATracker
 
@@ -286,6 +293,368 @@ def test_standard_provider_factory_loads_through_paper_soak_plugin_path(tmp_path
         oms.shutdown()
 
 
+def test_live_provider_runs_injected_closed_candle_through_order_exit_and_tca(
+    tmp_path,
+):
+    gate, broker, oms = _gate_and_oms()
+    audit = AuditService(tmp_path / "live-provider-audit.jsonl")
+    timestamps = pd.date_range(
+        "2026-01-01T00:00:00Z",
+        periods=4,
+        freq="min",
+    )
+    candles = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": [100.0, 100.1, 100.2, 100.3],
+            "high": [100.2, 100.3, 100.4, 100.5],
+            "low": [99.9, 100.0, 100.1, 100.2],
+            "close": [100.1, 100.2, 100.3, 100.4],
+            "volume": [1000.0, 1100.0, 1200.0, 1300.0],
+        }
+    )
+    fetches = []
+
+    def feed(*, symbol, timeframe, limit, now):
+        fetches.append((symbol, timeframe, limit, now))
+        return candles.iloc[:3 if len(fetches) == 1 else 4].copy()
+
+    class Forecaster:
+        def __init__(self):
+            self.forecast_calls = 0
+            self.seed_calls = []
+
+        def set_seed(self, seed):
+            self.seed_calls.append(seed)
+
+        def forecast(self, *, bars_df, x_ts, y_ts, pred_len):
+            self.forecast_calls += 1
+            assert len(bars_df) == len(x_ts) == 3
+            assert len(y_ts) == pred_len == 1
+            entry = float(bars_df["close"].iloc[-1])
+            return {
+                "entry_price": entry,
+                "summary": {
+                    "confidence_score": 0.9,
+                    "path_summary": {"terminal_return_std": 0.001},
+                },
+            }
+
+    forecaster = Forecaster()
+    trigger_calls = []
+
+    def trigger(forecast, macro, bars, **kwargs):
+        trigger_calls.append((macro, bars.copy(), kwargs))
+        if len(trigger_calls) > 1:
+            return TriggerDecision(
+                approved=False,
+                proposal=None,
+                rejection_reasons=("test_signal_veto",),
+                kronos_edge=0.0,
+                round_trip_cost=0.0,
+                macro_adjusted_confidence=0.0,
+            )
+        entry = float(forecast["entry_price"])
+        return TriggerDecision(
+            approved=True,
+            proposal=TradeProposal(
+                side="long",
+                entry_zone=(entry, entry),
+                invalidation_level=entry - 1.0,
+                target_level=entry + 2.0,
+                risk_reward_ratio=2.0,
+            ),
+            rejection_reasons=(),
+            kronos_edge=1.0,
+            round_trip_cost=0.0,
+            macro_adjusted_confidence=0.9,
+        )
+
+    current_time = [
+        timestamps[2].to_pydatetime() + pd.Timedelta(minutes=1, seconds=10)
+    ]
+    provider = get_live_cycle_provider(
+        oms=oms,
+        risk_gate=gate,
+        audit_service=audit,
+        symbols=("SOAK-TEST",),
+        feed=feed,
+        forecaster=forecaster,
+        timeframe="1m",
+        lookback=3,
+        pred_len=1,
+        seed=11,
+        trigger_evaluator=trigger,
+        clock=lambda: current_time[0],
+    )
+    exit_supervisor = ExitSupervisor(max_hold_bars=1)
+    tca_tracker = TCATracker()
+    try:
+        first = provider(
+            cycle=1,
+            exit_supervisor=exit_supervisor,
+            tca_tracker=tca_tracker,
+        )
+        assert first["strategy_status"] == "live_paper_active"
+        assert first["market_bar"]["timestamp"] == timestamps[2].isoformat()
+        assert forecaster.forecast_calls == 1
+        assert len(trigger_calls) == 1
+        assert trigger_calls[0][2]["spread"] == pytest.approx(0.01003)
+        assert trigger_calls[0][2]["slippage"] == pytest.approx(0.01003)
+        assert trigger_calls[0][2]["commission"] == pytest.approx(0.005)
+        assert broker.place_order_calls == 1
+        assert len(oms.positions) == 1
+        assert tca_tracker.aggregate_metrics()["trade_count"] == 0
+
+        current_time[0] = (
+            timestamps[3].to_pydatetime() + pd.Timedelta(minutes=1, seconds=10)
+        )
+        second = provider(
+            cycle=2,
+            exit_supervisor=exit_supervisor,
+            tca_tracker=tca_tracker,
+        )
+        assert second["market_bar"]["timestamp"] == timestamps[3].isoformat()
+        assert forecaster.forecast_calls == 2
+        assert not oms.positions
+        assert tca_tracker.aggregate_metrics()["trade_count"] == 1
+        assert second["open_positions"] == 0
+        assert any(
+            event.event_type == "paper_trade_closed"
+            for event in audit.events
+        )
+
+        duplicate = provider(
+            cycle=3,
+            exit_supervisor=exit_supervisor,
+            tca_tracker=tca_tracker,
+        )
+        assert duplicate["strategy_status"] == "waiting_for_new_closed_bar"
+        assert forecaster.forecast_calls == 2
+        assert audit.verify_chain()
+    finally:
+        oms.shutdown()
+
+
+def test_live_provider_feed_errors_and_stale_candles_do_not_submit_orders(tmp_path):
+    gate, broker, oms = _gate_and_oms()
+    audit = AuditService(tmp_path / "live-feed-errors.jsonl")
+    timestamp = pd.Timestamp("2020-01-01T00:00:00Z")
+
+    class Forecaster:
+        def forecast(self, **kwargs):
+            raise AssertionError("stale or failed feeds must not forecast")
+
+    def failing_feed(**kwargs):
+        raise RuntimeError("feed disconnected")
+
+    def make_provider(feed, now):
+        return get_live_cycle_provider(
+            oms=oms,
+            risk_gate=gate,
+            audit_service=audit,
+            symbols=("SOAK-TEST",),
+            feed=feed,
+            forecaster=Forecaster(),
+            lookback=1,
+            clock=lambda: now,
+        )
+
+    runner = None
+    try:
+        failed_provider = make_provider(
+            failing_feed,
+            datetime.now(timezone.utc),
+        )
+        runner = PaperSoakSupervisor(
+            oms=oms,
+            risk_gate=gate,
+            audit_service=audit,
+            symbols=("SOAK-TEST",),
+            cycle_runner=failed_provider,
+            max_cycles=1,
+            state_file=tmp_path / "feed-error-state.json",
+            kill_switch_file=tmp_path / "feed-error-kill.flag",
+        )
+        failed_state = runner.run()
+        assert failed_state["status"] == "market_feed_error"
+        assert failed_state["market_alpha"]["feed_status"][0]["status"] == (
+            "market_feed_error"
+        )
+        assert not oms.kill_switch_active
+        assert broker.place_order_calls == 0
+
+        stale_frame = pd.DataFrame(
+            {
+                "timestamp": [timestamp],
+                "open": [100.0],
+                "high": [100.2],
+                "low": [99.8],
+                "close": [100.1],
+                "volume": [100.0],
+            }
+        )
+        stale = make_provider(
+            lambda **kwargs: stale_frame,
+            datetime.now(timezone.utc),
+        )(
+            cycle=2,
+            exit_supervisor=ExitSupervisor(max_hold_bars=1),
+            tca_tracker=TCATracker(),
+        )
+        assert stale["strategy_status"] == "stale_market_data"
+        assert broker.place_order_calls == 0
+    finally:
+        if runner is not None:
+            runner.watchdog.stop(timeout=2)
+        oms.shutdown()
+
+
+def test_live_provider_residual_position_after_flatten_fails_closed(
+    tmp_path,
+    monkeypatch,
+):
+    gate, broker, oms = _gate_and_oms()
+    audit = AuditService(tmp_path / "live-residual-position.jsonl")
+    timestamps = pd.date_range("2026-01-01T00:00:00Z", periods=4, freq="min")
+    candles = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": [100.0, 100.1, 100.2, 100.3],
+            "high": [100.2, 100.3, 100.4, 100.5],
+            "low": [99.9, 100.0, 100.1, 100.2],
+            "close": [100.1, 100.2, 100.3, 100.4],
+            "volume": [1000.0, 1100.0, 1200.0, 1300.0],
+        }
+    )
+    fetches = 0
+
+    def feed(**kwargs):
+        nonlocal fetches
+        fetches += 1
+        return candles.iloc[:3 if fetches == 1 else 4].copy()
+
+    class Forecaster:
+        def forecast(self, *, bars_df, **kwargs):
+            entry = float(bars_df["close"].iloc[-1])
+            return {
+                "entry_price": entry,
+                "summary": {
+                    "confidence_score": 0.9,
+                    "path_summary": {"terminal_return_std": 0.001},
+                },
+            }
+
+    def trigger(forecast, macro, bars, **kwargs):
+        entry = float(forecast["entry_price"])
+        return TriggerDecision(
+            approved=True,
+            proposal=TradeProposal(
+                side="long",
+                entry_zone=(entry, entry),
+                invalidation_level=entry - 1.0,
+                target_level=entry + 2.0,
+                risk_reward_ratio=2.0,
+            ),
+            rejection_reasons=(),
+            kronos_edge=1.0,
+            round_trip_cost=0.0,
+            macro_adjusted_confidence=0.9,
+        )
+
+    now = timestamps[3].to_pydatetime() + pd.Timedelta(minutes=1, seconds=10)
+    provider = get_live_cycle_provider(
+        oms=oms,
+        risk_gate=gate,
+        audit_service=audit,
+        symbols=("SOAK-TEST",),
+        feed=feed,
+        forecaster=Forecaster(),
+        timeframe="1m",
+        lookback=3,
+        trigger_evaluator=trigger,
+        clock=lambda: now,
+    )
+    monkeypatch.setattr(oms, "flatten_position", lambda position: None)
+    runner = PaperSoakSupervisor(
+        oms=oms,
+        risk_gate=gate,
+        audit_service=audit,
+        symbols=("SOAK-TEST",),
+        cycle_runner=provider,
+        max_cycles=2,
+        poll_seconds=0.01,
+        exit_supervisor=ExitSupervisor(max_hold_bars=1),
+        state_file=tmp_path / "live-residual-state.json",
+        kill_switch_file=tmp_path / "live-residual-kill.flag",
+    )
+    try:
+        state = runner.run()
+        assert state["status"] == "cycle_failed"
+        assert state["system_health"]["kill_switch_active"]
+        assert oms.kill_switch_active
+        assert broker.place_order_calls == 1
+        assert not oms.positions
+        assert not any(
+            event.event_type == "paper_trade_closed"
+            for event in audit.events
+        )
+    finally:
+        runner.watchdog.stop(timeout=2)
+        oms.shutdown()
+
+
+def test_practice_market_feeds_filter_unclosed_candles_without_network():
+    now = datetime(2026, 1, 1, 0, 1, 30, tzinfo=timezone.utc)
+    start_ms = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+    binance = BinanceTestnetKlineFeed(
+        transport=lambda request, timeout: [
+            [start_ms, "100", "101", "99", "100.5", "10", start_ms + 59_999],
+            [
+                start_ms + 60_000,
+                "100.5",
+                "102",
+                "100",
+                "101",
+                "11",
+                start_ms + 119_999,
+            ],
+        ]
+    )
+    binance_bars = binance.fetch_closed_bars(
+        "BTC/USDT",
+        "1m",
+        2,
+        now=now,
+    )
+    assert len(binance_bars) == 1
+    assert binance_bars.iloc[0]["close"] == 100.5
+
+    oanda = OandaPracticeCandleFeed(
+        token="practice-token",
+        transport=lambda request, timeout: {
+            "candles": [
+                {
+                    "time": "2026-01-01T00:00:00Z",
+                    "complete": True,
+                    "volume": 10,
+                    "mid": {"o": "100", "h": "101", "l": "99", "c": "100.5"},
+                },
+                {
+                    "time": "2026-01-01T00:01:00Z",
+                    "complete": False,
+                    "volume": 0,
+                    "mid": {"o": "100.5", "h": "102", "l": "100", "c": "101"},
+                },
+            ]
+        },
+    )
+    oanda_bars = oanda.fetch_closed_bars("EUR/USD", "1m", 2, now=now)
+    assert len(oanda_bars) == 1
+    assert oanda_bars.iloc[0]["close"] == 100.5
+
+
 def test_existing_kill_flag_fires_before_any_cycle_and_blocks_entries(tmp_path):
     gate, broker, oms = _gate_and_oms()
     audit = AuditService(tmp_path / "kill-audit.jsonl")
@@ -505,6 +874,7 @@ def test_cli_defaults_and_missing_hmac_key_fail_closed(monkeypatch, capsys, tmp_
     assert args.symbols == "XAU/USD,EUR/USD"
     assert args.max_cycles == 0
     assert args.poll_seconds == 5.0
+    assert args.cycle_mode == "monitor"
     with pytest.raises(ValueError, match="--allow-ephemeral-key"):
         _load_risk_secret()
     assert len(_load_risk_secret(allow_ephemeral_key=True)) == 32
