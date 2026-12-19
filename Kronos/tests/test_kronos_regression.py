@@ -4,10 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-import torch
 from tqdm import tqdm
-
-from model import Kronos, KronosPredictor, KronosTokenizer
 
 TEST_DATA_ROOT = Path(__file__).parent / "data"
 INPUT_DATA_PATH = TEST_DATA_ROOT / "regression_input.csv"
@@ -34,6 +31,8 @@ SEED = 123
 DEVICE = "cpu"
 
 def set_seed(seed: int) -> None:
+    import torch
+
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -43,7 +42,12 @@ def set_seed(seed: int) -> None:
 
 
 @pytest.mark.parametrize("context_len", TEST_CTX_LEN)
+@pytest.mark.slow
+@pytest.mark.network
 def test_kronos_predictor_regression(context_len):
+    import torch
+    from model import Kronos, KronosPredictor, KronosTokenizer
+
     set_seed(SEED)
 
     expected_output_path = OUTPUT_DATA_DIR / f"regression_output_{context_len}.csv"
@@ -88,7 +92,12 @@ def test_kronos_predictor_regression(context_len):
     np.testing.assert_allclose(obtained, expected, rtol=REL_TOLERANCE)
 
 @pytest.mark.parametrize("context_len, expected_mse", zip(MSE_CTX_LEN, MSE_EXPECTED))
+@pytest.mark.slow
+@pytest.mark.network
 def test_kronos_predictor_mse(context_len, expected_mse):
+    import torch
+    from model import Kronos, KronosPredictor, KronosTokenizer
+
     set_seed(SEED)
 
     df = pd.read_csv(INPUT_DATA_PATH, parse_dates=["timestamps"])

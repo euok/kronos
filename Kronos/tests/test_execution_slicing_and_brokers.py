@@ -377,12 +377,20 @@ def test_oanda_rejects_live_url_and_oms_treats_timeout_as_unknown_exposure():
         oms.shutdown()
 
 
-def test_binance_testnet_uses_signed_otoco_order_and_queries_status_account():
+def test_binance_testnet_uses_signed_otoco_order_and_queries_status_account(
+    tmp_path,
+):
     _, _, approval = make_approval(
         symbol="BTC/USDT",
         entry=60_000.0,
         stop=59_000.0,
         target=62_000.0,
+    )
+    approval = replace(
+        approval,
+        entry_price=60_000.001,
+        stop=59_000.009,
+        target=62_000.009,
     )
     def respond(request):
         path = urlsplit(request.full_url).path
@@ -429,6 +437,7 @@ def test_binance_testnet_uses_signed_otoco_order_and_queries_status_account():
         secret="test-secret",
         transport=transport,
         clock_ms=lambda: 1_700_000_000_000,
+        state_path=tmp_path / "binance-orders.json",
     )
     order = adapter.place_order("local-order", approval)
 
@@ -446,10 +455,18 @@ def test_binance_testnet_uses_signed_otoco_order_and_queries_status_account():
     assert parsed_url.path.endswith("/api/v3/orderList/otoco")
     assert query["workingType"] == ["LIMIT"]
     assert query["workingSide"] == ["BUY"]
+    assert query["workingPrice"] == ["60000.01"]
     assert query["pendingAboveType"] == ["TAKE_PROFIT_LIMIT"]
+    assert query["pendingAbovePrice"] == ["62000"]
+    assert query["pendingAboveStopPrice"] == ["62000"]
     assert query["pendingBelowType"] == ["STOP_LOSS_LIMIT"]
+    assert query["pendingBelowPrice"] == ["58999.99"]
+    assert query["pendingBelowStopPrice"] == ["59000"]
     assert query["signature"] == [expected_signature]
     assert request.get_header("X-mbx-apikey") == "test-key"
+    assert order.entry_price == pytest.approx(60_000.01)
+    assert order.take_profit == pytest.approx(62_000.0)
+    assert order.stop_loss == pytest.approx(59_000.0)
 
     listed = adapter.list_orders()
     positions = adapter.list_positions()
@@ -457,6 +474,52 @@ def test_binance_testnet_uses_signed_otoco_order_and_queries_status_account():
     assert positions[0].symbol == "BTC/USDT"
     assert positions[0].units == pytest.approx(0.25)
     assert len(transport.requests) == 4
+
+    state = json.loads((tmp_path / "binance-orders.json").read_text(encoding="utf-8"))
+    assert {"local-order", "local-orderT", "local-orderS"} <= set(
+        state["known_client_order_ids"]
+    )
+
+    restarted_transport = RecordingTransport(
+        lambda request: (
+            [
+                {
+                    "clientOrderId": "local-orderT",
+                    "symbol": "BTCUSDT",
+                    "side": "SELL",
+                    "origQty": "0.25",
+                    "price": "62000",
+                    "status": "NEW",
+                },
+                {
+                    "clientOrderId": "local-orderS",
+                    "symbol": "BTCUSDT",
+                    "side": "SELL",
+                    "origQty": "0.25",
+                    "price": "58999.99",
+                    "stopPrice": "59000",
+                    "status": "NEW",
+                },
+            ]
+            if urlsplit(request.full_url).path.endswith("/v3/openOrders")
+            else {
+                "status": "NEW",
+                "executedQty": "0",
+                "cummulativeQuoteQty": "0",
+            }
+        )
+    )
+    restarted_adapter = BinanceTestnetBrokerAdapter(
+        api_key="test-key",
+        secret="test-secret",
+        transport=restarted_transport,
+        clock_ms=lambda: 1_700_000_000_000,
+        state_path=tmp_path / "binance-orders.json",
+    )
+    restarted_orders = restarted_adapter.list_orders()
+    assert len(restarted_orders) == 1
+    assert restarted_orders[0].order_id == "local-order"
+    assert restarted_orders[0].state is OrderState.NEW
 
 
 def request_params(request):
@@ -539,6 +602,35 @@ def test_binance_unmapped_open_orders_remain_unknown_worst_case_exposure():
         oms.shutdown()
 
 
+def test_binance_list_positions_filters_dust_and_irrelevant_assets(tmp_path):
+    balances = [
+        {"asset": "BTC", "free": "0.00001", "locked": "0"},
+        {"asset": "ETH", "free": "2", "locked": "0"},
+    ]
+    adapter = BinanceTestnetBrokerAdapter(
+        api_key="test-key",
+        secret="test-secret",
+        transport=RecordingTransport(
+            lambda request: {"balances": balances}
+            if urlsplit(request.full_url).path.endswith("/v3/account")
+            else {}
+        ),
+        state_path=tmp_path / "binance-orders.json",
+    )
+
+    assert adapter.list_positions() == ()
+
+    balances[:] = [
+        {"asset": "BTC", "free": "0.25", "locked": "0.0001"},
+        {"asset": "USDT", "free": "1000", "locked": "0"},
+    ]
+    positions = adapter.list_positions()
+    assert len(positions) == 1
+    assert positions[0].symbol == "BTC/USDT"
+    assert positions[0].side == "long"
+    assert positions[0].units == pytest.approx(0.2501)
+
+
 def test_oms_counts_unknown_submission_as_full_worst_case_exposure():
     risk_gate, now, approval = make_approval()
 
@@ -583,7 +675,7 @@ def test_venue_sync_resolves_unknown_order_state_and_clears_worst_case_fill():
         oms.shutdown()
 
 
-def test_binance_http_5xx_on_submission_becomes_unknown():
+def test_binance_http_5xx_on_submission_becomes_unknown(tmp_path):
     risk_gate, now, approval = make_approval(
         symbol="BTC/USDT",
         entry=60_000.0,
@@ -601,6 +693,7 @@ def test_binance_http_5xx_on_submission_becomes_unknown():
         api_key="test-key",
         secret="test-secret",
         transport=RecordingTransport(respond),
+        state_path=tmp_path / "binance-orders.json",
     )
     oms = OrderManagementSystem(risk_gate, adapter, auto_reconcile=False)
     try:

@@ -1,4 +1,4 @@
-FROM python:3.11-slim AS api
+FROM python:3.11.13-slim-bookworm AS api
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -24,7 +24,7 @@ USER 10001:10001
 EXPOSE 8000
 CMD ["python", "-m", "console.api"]
 
-FROM node:22-alpine AS ui-build
+FROM node:22.16.0-alpine3.21 AS ui-build
 WORKDIR /build
 
 COPY console/openapi.json ./console/openapi.json
@@ -34,7 +34,7 @@ RUN npm ci
 COPY console/ui/ ./
 RUN npm run api:generate && npm run build
 
-FROM nginxinc/nginx-unprivileged:stable-alpine AS ui
+FROM nginxinc/nginx-unprivileged:1.28.0-alpine AS ui
 COPY --from=ui-build --chown=101:101 /build/console/ui/dist /usr/share/nginx/html
 COPY --chown=101:101 console/ui/nginx.conf /etc/nginx/conf.d/default.conf
 EXPOSE 8080

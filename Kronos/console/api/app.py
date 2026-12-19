@@ -135,15 +135,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        if (
-            not isinstance(configured_token, str)
-            or len(configured_token.encode("utf-8")) < 32
-        ):
-            raise RuntimeError(
-                f"{AUTH_TOKEN_ENV} must contain at least 32 bytes before starting "
-                "the console API"
-            )
         try:
+            if (
+                not isinstance(configured_token, str)
+                or len(configured_token.encode("utf-8")) < 32
+            ):
+                raise RuntimeError(
+                    f"{AUTH_TOKEN_ENV} must contain at least 32 bytes before starting "
+                    "the console API"
+                )
             yield
         finally:
             job_manager.shutdown()

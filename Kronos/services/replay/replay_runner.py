@@ -1746,6 +1746,13 @@ class ReplayRunner:
         )
         equity = self.config.initial_equity
         peak_equity = equity
+        bar_timestamps = frame.index
+        open_values = frame["open"].to_numpy(dtype=float)
+        high_values = frame["high"].to_numpy(dtype=float)
+        low_values = frame["low"].to_numpy(dtype=float)
+        close_values = frame["close"].to_numpy(dtype=float)
+        volume_values = frame["volume"].to_numpy(dtype=float)
+        close_returns = frame["close"].pct_change().to_numpy(dtype=float)
         daily_pnl_by_date: dict[Any, float] = {}
         closed_returns: list[float] = []
         order_times: deque[datetime] = deque()
@@ -1754,15 +1761,16 @@ class ReplayRunner:
         slippages: list[float] = []
         approved_count = 0
         regime_cursor = 0
-        bar_artifacts = [
-            {
+        bar_artifacts = []
+        for index, timestamp in enumerate(bar_timestamps):
+            bar_artifacts.append({
                 "index": index,
                 "timestamp": pd.Timestamp(timestamp).isoformat(),
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "volume": float(row["volume"]),
+                "open": float(open_values[index]),
+                "high": float(high_values[index]),
+                "low": float(low_values[index]),
+                "close": float(close_values[index]),
+                "volume": float(volume_values[index]),
                 "regime_label": None,
                 "permutation_entropy": None,
                 "efficiency_ratio": None,
@@ -1770,9 +1778,7 @@ class ReplayRunner:
                 "stop_loss": None,
                 "take_profit": None,
                 "markers": [],
-            }
-            for index, (timestamp, row) in enumerate(frame.iterrows())
-        ]
+            })
         decision_artifacts: list[dict[str, Any]] = []
         exit_supervisor = ExitSupervisor(
             max_hold_bars=min(
@@ -2245,9 +2251,9 @@ class ReplayRunner:
 
             while order_times and (now - order_times[0]).total_seconds() >= 60:
                 order_times.popleft()
-            historical_returns = (
-                history["close"].pct_change().dropna().to_numpy(dtype=float)
-            )
+            historical_returns = close_returns[
+                cursor - self.config.lookback + 1 : cursor
+            ]
             if historical_returns.size == 0:
                 historical_returns = np.asarray([0.0])
             event_blackouts = (

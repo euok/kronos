@@ -386,16 +386,53 @@ def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_l
     return x
 
 
-def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context, pred_len, clip=5, T=1.0, top_k=0, top_p=0.99, sample_count=5, verbose=False):
+def auto_regressive_inference(
+    tokenizer,
+    model,
+    x,
+    x_stamp,
+    y_stamp,
+    max_context,
+    pred_len,
+    clip=5,
+    T=1.0,
+    top_k=0,
+    top_p=0.99,
+    sample_count=5,
+    verbose=False,
+    encoded_context=None,
+):
     with torch.no_grad():
         x = torch.clip(x, -clip, clip)
 
         device = x.device
-        x = x.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, x.size(1), x.size(2)).to(device)
-        x_stamp = x_stamp.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, x_stamp.size(1), x_stamp.size(2)).to(device)
-        y_stamp = y_stamp.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, y_stamp.size(1), y_stamp.size(2)).to(device)
+        if sample_count != 1:
+            x = (
+                x.unsqueeze(1)
+                .repeat(1, sample_count, 1, 1)
+                .reshape(-1, x.size(1), x.size(2))
+            )
+            x_stamp = (
+                x_stamp.unsqueeze(1)
+                .repeat(1, sample_count, 1, 1)
+                .reshape(-1, x_stamp.size(1), x_stamp.size(2))
+            )
+            y_stamp = (
+                y_stamp.unsqueeze(1)
+                .repeat(1, sample_count, 1, 1)
+                .reshape(-1, y_stamp.size(1), y_stamp.size(2))
+            )
+        else:
+            x = x.contiguous()
+            x_stamp = x_stamp.contiguous()
+            y_stamp = y_stamp.contiguous()
+        x = x.to(device)
+        x_stamp = x_stamp.to(device)
+        y_stamp = y_stamp.to(device)
 
-        x_token = tokenizer.encode(x, half=True)
+        x_token = encoded_context
+        if x_token is None:
+            x_token = tokenizer.encode(x, half=True)
         
         initial_seq_len = x.size(1)
         batch_size = x_token[0].size(0)
@@ -507,9 +544,15 @@ class KronosPredictor:
 
     def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose):
 
-        x_tensor = torch.from_numpy(np.array(x).astype(np.float32)).to(self.device)
-        x_stamp_tensor = torch.from_numpy(np.array(x_stamp).astype(np.float32)).to(self.device)
-        y_stamp_tensor = torch.from_numpy(np.array(y_stamp).astype(np.float32)).to(self.device)
+        def as_tensor(values):
+            array = np.asarray(values, dtype=np.float32)
+            if not array.flags.c_contiguous or not array.flags.writeable:
+                array = np.array(array, dtype=np.float32, copy=True, order="C")
+            return torch.from_numpy(array).to(self.device)
+
+        x_tensor = as_tensor(x)
+        x_stamp_tensor = as_tensor(x_stamp)
+        y_stamp_tensor = as_tensor(y_stamp)
 
         preds = auto_regressive_inference(self.tokenizer, self.model, x_tensor, x_stamp_tensor, y_stamp_tensor, self.max_context, pred_len,
                                           self.clip, T, top_k, top_p, sample_count, verbose)

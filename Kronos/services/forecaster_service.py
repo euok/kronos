@@ -227,29 +227,17 @@ def summarize_paths(
 
     stop_price = entry_price * (1 - stop_loss_pct)
     target_price = entry_price * (1 + profit_target_pct)
-    stop_first_count = 0
-    target_first_count = 0
-    no_barrier_count = 0
-    for path_highs, path_lows in zip(highs, lows):
-        outcome = "no_hit"
-        for high, low in zip(path_highs, path_lows):
-            stop_hit = low <= stop_price
-            target_hit = high >= target_price
-            if stop_hit and target_hit:
-                outcome = "stop_first"
-                break
-            if stop_hit:
-                outcome = "stop_first"
-                break
-            if target_hit:
-                outcome = "target_first"
-                break
-        if outcome == "stop_first":
-            stop_first_count += 1
-        elif outcome == "target_first":
-            target_first_count += 1
-        else:
-            no_barrier_count += 1
+    stop_hits = lows <= stop_price
+    target_hits = highs >= target_price
+    barrier_hits = stop_hits | target_hits
+    has_barrier_hit = barrier_hits.any(axis=1)
+    first_hit_indices = barrier_hits.argmax(axis=1)
+    path_indices = np.arange(n_paths)
+    stop_first = has_barrier_hit & stop_hits[path_indices, first_hit_indices]
+    target_first = has_barrier_hit & ~stop_hits[path_indices, first_hit_indices]
+    stop_first_count = int(np.count_nonzero(stop_first))
+    target_first_count = int(np.count_nonzero(target_first))
+    no_barrier_count = int(np.count_nonzero(~has_barrier_hit))
 
     horizon_rows = []
     for horizon in range(pred_len):
@@ -543,9 +531,26 @@ class KronosForecaster:
         x_tensor = torch.from_numpy(x_normalized[None, :, :]).to(self.device)
         x_stamp_tensor = torch.from_numpy(x_time_features[None, :, :]).to(self.device)
         y_stamp_tensor = torch.from_numpy(y_time_features[None, :, :]).to(self.device)
+        encoded_context = None
+        encode = getattr(self.tokenizer, "encode", None)
+        if callable(encode):
+            with torch.inference_mode():
+                encoded_context = encode(
+                    torch.clip(x_tensor, -self.clip, self.clip),
+                    half=True,
+                )
+
+        forecast_index = pd.DatetimeIndex(y_timestamps)
+        sampled_path_values = np.empty(
+            (self.n_paths, pred_len, len(PRICE_COLUMNS)),
+            dtype=np.float32,
+        )
         sampled_paths: list[pd.DataFrame] = []
         with torch.inference_mode():
-            for _ in range(self.n_paths):
+            for path_index in range(self.n_paths):
+                inference_options = {}
+                if encoded_context is not None:
+                    inference_options["encoded_context"] = encoded_context
                 sampled = auto_regressive_inference(
                     self.tokenizer,
                     self.model,
@@ -560,6 +565,7 @@ class KronosForecaster:
                     top_p=top_p,
                     sample_count=1,
                     verbose=verbose,
+                    **inference_options,
                 )
                 sampled_values = self._prediction_horizon(sampled, pred_len)
                 denormalized = sampled_values * (x_std + 1e-5) + x_mean
@@ -570,20 +576,23 @@ class KronosForecaster:
                 candle_lows = prices.min(axis=1)
                 prices[:, 1] = candle_highs
                 prices[:, 2] = candle_lows
+                sampled_path_values[path_index] = prices
                 path = pd.DataFrame(
                     prices,
                     columns=PRICE_COLUMNS,
-                    index=pd.DatetimeIndex(y_timestamps),
+                    index=forecast_index,
                 )
                 sampled_paths.append(path)
 
         summary = summarize_paths(
-            sampled_paths,
+            sampled_path_values,
             last_close=float(features["close"].iloc[-1]),
             stop_loss_pct=stop_loss_pct,
             profit_target_pct=profit_target_pct,
             calibrator=self.calibrator,
         )
+        for horizon, timestamp in zip(summary["horizons"], forecast_index):
+            horizon["timestamp"] = timestamp
         return {
             "model_fingerprint": self.model_fingerprint,
             "model_version": self.model_version,

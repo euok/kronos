@@ -8,9 +8,12 @@ import json
 import math
 import os
 import socket
+import tempfile
+import threading
 import time
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -49,6 +52,13 @@ _OANDA_GRANULARITIES = {
     "4h": "H4",
     "1d": "D",
 }
+
+
+def _default_binance_state_path(endpoint: str, api_key: str) -> Path:
+    identity = hashlib.sha256(
+        f"{endpoint}\0{api_key}".encode("utf-8")
+    ).hexdigest()[:16]
+    return Path.home() / ".kronos" / "binance-testnet" / f"{identity}.json"
 
 
 class BrokerHTTPError(RuntimeError):
@@ -633,6 +643,7 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
         recv_window_ms: int = 5000,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
         flatten_collar_pct: float = 0.01,
+        state_path: str | Path | None = None,
     ) -> None:
         if not isinstance(allow_live, bool):
             raise ValueError("allow_live must be a boolean")
@@ -675,11 +686,98 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
         self.flatten_collar_pct = flatten_collar_pct
         self._known_orders: dict[str, BrokerOrder] = {}
         self._order_list_ids: dict[str, str] = {}
+        self._known_client_order_ids: set[str] = set()
+        self._state_lock = threading.RLock()
+        self._state_path = (
+            Path(state_path).expanduser()
+            if state_path is not None
+            else _default_binance_state_path(endpoint, active_key)
+        )
         super().__init__(
             base_url=endpoint,
             transport=transport,
             timeout_seconds=timeout_seconds,
         )
+        self._load_order_state()
+
+    def _load_order_state(self) -> None:
+        try:
+            payload = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("version") != 1
+            or not isinstance(payload.get("orders"), Mapping)
+            or not isinstance(payload.get("known_client_order_ids"), list)
+            or not isinstance(payload.get("order_list_ids"), Mapping)
+        ):
+            raise ValueError(f"Invalid Binance order state file: {self._state_path}")
+
+        for order_id, raw_order in payload["orders"].items():
+            if not isinstance(order_id, str) or not isinstance(raw_order, Mapping):
+                raise ValueError(f"Invalid Binance order state file: {self._state_path}")
+            order_fields = dict(raw_order)
+            try:
+                order_fields["state"] = OrderState(order_fields["state"])
+                order = BrokerOrder(**order_fields)
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Invalid Binance order state file: {self._state_path}"
+                ) from error
+            if order.order_id != order_id:
+                raise ValueError(f"Invalid Binance order state file: {self._state_path}")
+            self._known_orders[order_id] = order
+
+        known_ids = payload["known_client_order_ids"]
+        if any(not isinstance(client_id, str) for client_id in known_ids):
+            raise ValueError(f"Invalid Binance order state file: {self._state_path}")
+        self._known_client_order_ids.update(known_ids)
+        self._known_client_order_ids.update(self._known_orders)
+        for order_id in self._known_orders:
+            self._known_client_order_ids.update(
+                (f"{order_id}T", f"{order_id}S")
+            )
+
+        for order_id, list_id in payload["order_list_ids"].items():
+            if not isinstance(order_id, str) or not isinstance(list_id, str):
+                raise ValueError(f"Invalid Binance order state file: {self._state_path}")
+            self._order_list_ids[order_id] = list_id
+        for order_id in self._known_orders:
+            self._order_list_ids.setdefault(order_id, f"{order_id}L")
+
+    def _persist_order_state(self) -> None:
+        payload = {
+            "version": 1,
+            "orders": {
+                order_id: {
+                    **order.__dict__,
+                    "state": order.state.value,
+                }
+                for order_id, order in self._known_orders.items()
+            },
+            "known_client_order_ids": sorted(self._known_client_order_ids),
+            "order_list_ids": self._order_list_ids,
+        }
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._state_path.parent,
+                prefix=f".{self._state_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                json.dump(payload, temporary_file, sort_keys=True)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, self._state_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def _signed_query(self, params: Mapping[str, Any]) -> str:
         values = {key: value for key, value in params.items() if value is not None}
@@ -720,47 +818,86 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
                 "Binance Spot OTOCO supports long entry orders only"
             )
         spec = DEFAULT_INSTRUMENTS[approval.symbol]
+        entry_price = quantize_price(approval.entry_price, spec, "buy")
+        target_price = quantize_price(approval.target, spec, "sell")
+        stop_price = quantize_price(approval.stop, spec, "sell")
         stop_limit_price = quantize_price(
-            max(float(spec.tick_size), approval.stop - float(spec.tick_size)),
+            max(float(spec.tick_size), stop_price - float(spec.tick_size)),
             spec,
             "sell",
         )
         list_client_id = f"{order_id}L"
+        take_profit_client_id = f"{order_id}T"
+        stop_loss_client_id = f"{order_id}S"
+        quantity = quantize_quantity(approval.units, spec)
+        pending_order = BrokerOrder(
+            order_id=order_id,
+            decision_id=approval.decision_id,
+            symbol=approval.symbol,
+            side=approval.side,
+            units=quantity,
+            filled_units=0.0,
+            entry_price=entry_price,
+            stop_loss=stop_price,
+            take_profit=target_price,
+            max_slippage=approval.max_slippage,
+            state=OrderState.PENDING,
+            server_side_protection=False,
+        )
+        with self._state_lock:
+            self._known_orders[order_id] = pending_order
+            self._order_list_ids[order_id] = list_client_id
+            self._known_client_order_ids.update(
+                (order_id, take_profit_client_id, stop_loss_client_id)
+            )
+            try:
+                self._persist_order_state()
+            except OSError:
+                self._known_orders.pop(order_id, None)
+                self._order_list_ids.pop(order_id, None)
+                self._known_client_order_ids.difference_update(
+                    (order_id, take_profit_client_id, stop_loss_client_id)
+                )
+                raise
         params = {
             "symbol": symbol,
             "listClientOrderId": list_client_id,
             "workingType": "LIMIT",
             "workingSide": "BUY",
             "workingClientOrderId": order_id,
-            "workingPrice": _format_number(approval.entry_price),
-            "workingQuantity": _format_number(
-                quantize_quantity(approval.units, spec)
-            ),
+            "workingPrice": _format_number(entry_price),
+            "workingQuantity": _format_number(quantity),
             "workingTimeInForce": "GTC",
             "pendingSide": "SELL",
-            "pendingQuantity": _format_number(
-                quantize_quantity(approval.units, spec)
-            ),
+            "pendingQuantity": _format_number(quantity),
             "pendingAboveType": "TAKE_PROFIT_LIMIT",
-            "pendingAboveClientOrderId": f"{order_id}T",
-            "pendingAbovePrice": _format_number(approval.target),
-            "pendingAboveStopPrice": _format_number(approval.target),
+            "pendingAboveClientOrderId": take_profit_client_id,
+            "pendingAbovePrice": _format_number(target_price),
+            "pendingAboveStopPrice": _format_number(target_price),
             "pendingAboveTimeInForce": "GTC",
             "pendingBelowType": "STOP_LOSS_LIMIT",
-            "pendingBelowClientOrderId": f"{order_id}S",
+            "pendingBelowClientOrderId": stop_loss_client_id,
             "pendingBelowPrice": _format_number(stop_limit_price),
-            "pendingBelowStopPrice": _format_number(approval.stop),
+            "pendingBelowStopPrice": _format_number(stop_price),
             "pendingBelowTimeInForce": "GTC",
         }
-        response = self._private_request(
-            "POST",
-            "v3/orderList/otoco",
-            params,
-            order_submission=True,
-        )
+        try:
+            response = self._private_request(
+                "POST",
+                "v3/orderList/otoco",
+                params,
+                order_submission=True,
+            )
+        except BrokerRequestRejectedError:
+            with self._state_lock:
+                self._known_orders.pop(order_id, None)
+                self._order_list_ids.pop(order_id, None)
+                self._known_client_order_ids.difference_update(
+                    (order_id, take_profit_client_id, stop_loss_client_id)
+                )
+                self._persist_order_state()
+            raise
         reports = response.get("orderReports")
-        take_profit_client_id = f"{order_id}T"
-        stop_loss_client_id = f"{order_id}S"
         reported_client_ids = {
             str(report.get("clientOrderId"))
             for report in reports or ()
@@ -786,48 +923,47 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
         state = _order_state(working.get("status", "NEW"))
         filled_units = float(working.get("executedQty", 0.0))
         if state is OrderState.UNKNOWN:
-            filled_units = approval.units
+            filled_units = quantity
         average_fill = None
         if filled_units > 0:
             cumulative_quote = float(working.get("cummulativeQuoteQty", 0.0))
             average_fill = (
                 cumulative_quote / filled_units
                 if cumulative_quote > 0
-                else approval.entry_price
+                else entry_price
             )
         order = BrokerOrder(
             order_id=order_id,
             decision_id=approval.decision_id,
             symbol=approval.symbol,
             side=approval.side,
-            units=approval.units,
+            units=quantity,
             filled_units=filled_units,
-            entry_price=approval.entry_price,
-            stop_loss=approval.stop,
-            take_profit=approval.target,
+            entry_price=entry_price,
+            stop_loss=stop_price,
+            take_profit=target_price,
             max_slippage=approval.max_slippage,
             state=state,
             server_side_protection=protection_confirmed,
             average_fill_price=average_fill,
         )
-        self._known_orders[order_id] = order
-        self._order_list_ids[order_id] = list_client_id
+        with self._state_lock:
+            self._known_orders[order_id] = order
+            self._order_list_ids[order_id] = list_client_id
+            self._persist_order_state()
         return order
 
     def list_orders(self) -> tuple[BrokerOrder, ...]:
         open_orders = self._private_request("GET", "v3/openOrders", {})
         orders: list[BrokerOrder] = []
-        known_ids = set(self._known_orders)
+        with self._state_lock:
+            known_ids = set(self._known_client_order_ids)
+            known_orders = tuple(self._known_orders.items())
         for item in open_orders if isinstance(open_orders, list) else ():
             if not isinstance(item, Mapping):
                 continue
             client_id = str(item.get("clientOrderId", ""))
             if not client_id or client_id in known_ids:
-                continue
-            if any(
-                client_id in {f"{order_id}T", f"{order_id}S"}
-                for order_id in known_ids
-            ):
                 continue
             symbol = _BINANCE_REVERSE_SYMBOLS.get(str(item.get("symbol")))
             if symbol is None:
@@ -853,7 +989,7 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
                     average_fill_price=float(item.get("price", 1.0)),
                 )
             )
-        for order_id, previous in tuple(self._known_orders.items()):
+        for order_id, previous in known_orders:
             symbol = _BINANCE_SYMBOLS[previous.symbol]
             try:
                 response = self._private_request(
@@ -894,20 +1030,37 @@ class BinanceTestnetBrokerAdapter(_UrllibAdapter):
                     "average_fill_price": average_fill,
                 }
             )
-            self._known_orders[order_id] = order
+            with self._state_lock:
+                self._known_orders[order_id] = order
+                self._persist_order_state()
             orders.append(order)
         return tuple(orders)
 
     def list_positions(self) -> tuple[BrokerPosition, ...]:
         response = self._private_request("GET", "v3/account", {})
-        for balance in response.get("balances", []):
-            if balance.get("asset") == "BTC":
-                units = float(balance.get("free", 0.0)) + float(
-                    balance.get("locked", 0.0)
-                )
-                if units > 0:
-                    return (BrokerPosition("BTC/USDT", "long", units),)
-                break
+        balances = response.get("balances", [])
+        if not isinstance(balances, list):
+            raise ValueError("Binance account response has invalid balances")
+        spec = DEFAULT_INSTRUMENTS["BTC/USDT"]
+        units = Decimal("0")
+        for balance in balances:
+            if not isinstance(balance, Mapping) or balance.get("asset") != "BTC":
+                continue
+            try:
+                free = Decimal(str(balance.get("free", "0")))
+                locked = Decimal(str(balance.get("locked", "0")))
+            except (InvalidOperation, TypeError, ValueError) as error:
+                raise ValueError("Binance account response has invalid BTC balance") from error
+            if (
+                not free.is_finite()
+                or not locked.is_finite()
+                or free < 0
+                or locked < 0
+            ):
+                raise ValueError("Binance account response has invalid BTC balance")
+            units += free + locked
+        if units >= spec.min_lot:
+            return (BrokerPosition("BTC/USDT", "long", float(units)),)
         return ()
 
     def cancel_order(self, order_id: str) -> None:

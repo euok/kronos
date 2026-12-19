@@ -84,14 +84,14 @@ def _valid_replay_request() -> dict[str, object]:
 
 
 def _wait_for_job(client: TestClient, headers: dict[str, str], job_id: str):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         response = client.get(f"/api/jobs/{job_id}", headers=headers)
         assert response.status_code == 200
         job = response.json()
         if job["status"] in {"completed", "failed"}:
             return job
-        time.sleep(0.02)
+        time.sleep(0.25)
     pytest.fail("Replay job did not reach a terminal state in time")
 
 

@@ -215,8 +215,133 @@ def test_forecast_runs_independent_single_path_samples(monkeypatch):
     assert all(list(path.columns) == ["open", "high", "low", "close"] for path in forecast["paths"])
     assert all(path.index.equals(y_ts) for path in forecast["paths"])
     assert forecast["summary"]["path_count"] == 3
+    assert forecast["summary"] == summarize_paths(
+        forecast["paths"],
+        last_close=forecast["entry_price"],
+    )
     assert forecast["model_fingerprint"] == forecaster.model_fingerprint
     assert len(forecast["model_fingerprint"]) == 64
+
+
+def test_forecast_reuses_encoded_history_across_independent_paths(monkeypatch):
+    class CountingTokenizer(MockTokenizer):
+        def __init__(self):
+            self.encoded_inputs = []
+
+        def encode(self, values, *, half):
+            self.encoded_inputs.append(values.clone())
+            return object()
+
+    tokenizer = CountingTokenizer()
+    encoded_contexts = []
+
+    def fake_inference(
+        tokenizer,
+        model,
+        x,
+        x_stamp,
+        y_stamp,
+        max_context,
+        pred_len,
+        clip,
+        T,
+        top_k,
+        top_p,
+        sample_count,
+        verbose,
+        encoded_context=None,
+    ):
+        encoded_contexts.append(encoded_context)
+        return np.zeros((1, pred_len, 6), dtype=np.float32)
+
+    monkeypatch.setattr(
+        forecaster_service,
+        "auto_regressive_inference",
+        fake_inference,
+    )
+    forecaster = KronosForecaster(
+        MockModel(),
+        tokenizer,
+        device="cpu",
+        max_context=32,
+        n_paths=3,
+    )
+    x_ts = pd.date_range("2025-01-01", periods=len(make_bars()), freq="D")
+    y_ts = pd.date_range("2025-01-09", periods=2, freq="D")
+
+    forecast = forecaster.forecast(make_bars(), x_ts, y_ts, pred_len=2)
+
+    assert len(tokenizer.encoded_inputs) == 1
+    assert len(encoded_contexts) == 3
+    assert all(value is encoded_contexts[0] for value in encoded_contexts)
+    assert len(forecast["paths"]) == 3
+
+
+def test_cached_inference_context_preserves_seeded_samples():
+    class Tokenizer:
+        def encode(self, values, *, half):
+            first = torch.remainder((values[:, :, 0] * 100).round().long(), 4)
+            second = torch.remainder((values[:, :, 1] * 100).round().long(), 4)
+            return first, second
+
+        def decode(self, tokens, *, half):
+            first, second = tokens
+            return torch.stack(
+                (
+                    first,
+                    second,
+                    first + second,
+                    first - second,
+                    first * 0,
+                    second * 0,
+                ),
+                dim=-1,
+            ).float()
+
+    class Model:
+        def decode_s1(self, first, second, timestamps):
+            batch, sequence = first.shape
+            logits = torch.zeros(batch, sequence, 4)
+            return logits, first.float().unsqueeze(-1)
+
+        def decode_s2(self, context, first):
+            batch, sequence = first.shape
+            return torch.zeros(batch, sequence, 4)
+
+    tokenizer = Tokenizer()
+    model = Model()
+    x = torch.tensor([[[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]])
+    x_stamp = torch.zeros(1, 3, 4)
+    y_stamp = torch.zeros(1, 2, 4)
+    options = {
+        "max_context": 3,
+        "pred_len": 2,
+        "top_p": 1.0,
+        "sample_count": 1,
+    }
+
+    torch.manual_seed(73)
+    uncached = forecaster_service.auto_regressive_inference(
+        tokenizer,
+        model,
+        x,
+        x_stamp,
+        y_stamp,
+        **options,
+    )
+    encoded_context = tokenizer.encode(torch.clip(x, -5.0, 5.0), half=True)
+    torch.manual_seed(73)
+    cached = forecaster_service.auto_regressive_inference(
+        tokenizer,
+        model,
+        x,
+        x_stamp,
+        y_stamp,
+        encoded_context=encoded_context,
+        **options,
+    )
+
+    np.testing.assert_array_equal(uncached, cached)
 
 
 def test_forecast_repairs_inverted_predicted_candle_range(monkeypatch):

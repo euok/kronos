@@ -87,9 +87,10 @@ recommended.
 ## Docker Compose
 
 The Compose stack builds the API and static UI from the multi-stage
-`Dockerfile`. It requires separate auth and HMAC values and fails configuration
-when either is missing. Create a local `.env` file (ignored by Git) with
-independently generated values:
+`Dockerfile`. Create a local `.env` file (ignored by Git) with separate auth
+and HMAC secrets of at least 32 bytes; blank values intentionally make Compose
+fail configuration. `.env.example` documents the required and optional
+variables. Generate independent values:
 
 ```powershell
 $token = python -c "import secrets; print(secrets.token_urlsafe(32))"
@@ -99,6 +100,15 @@ KRONOS_CONSOLE_AUTH_TOKEN=$token
 KRONOS_RISK_HMAC_KEY=$hmac
 "@ | Set-Content -Encoding ascii .env
 ```
+
+`OANDA_PRACTICE_TOKEN`/`OANDA_ACCOUNT_ID` and Binance testnet credentials in
+`.env.example` are optional for local `run_paper_soak.py` use and are not
+passed into the Compose services. Feed and cycle selection are CLI flags, not
+Compose environment settings: the runner defaults to `--cycle-mode monitor`
+and `--broker mock`; explicit `--cycle-mode live` with
+`--market-feed oanda_practice` or `binance_testnet` selects a paper feed and
+requires the matching practice/testnet credentials. Compose itself provides
+only the authenticated PAPER/REPLAY console, not a broker or feed.
 
 Then start and stop the stack from `Kronos/`:
 
