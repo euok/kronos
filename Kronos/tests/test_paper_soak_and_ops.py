@@ -334,9 +334,15 @@ def test_live_provider_runs_injected_closed_candle_through_order_exit_and_tca(
             entry = float(bars_df["close"].iloc[-1])
             return {
                 "entry_price": entry,
+                "paths": [
+                    pd.DataFrame({"close": [entry + 0.1]})
+                ],
                 "summary": {
                     "confidence_score": 0.9,
-                    "path_summary": {"terminal_return_std": 0.001},
+                    "path_summary": {
+                        "terminal_return_std": 0.001,
+                        "terminal_return_samples": [-0.01, 0.0, 0.01],
+                    },
                 },
             }
 
@@ -397,6 +403,18 @@ def test_live_provider_runs_injected_closed_candle_through_order_exit_and_tca(
         )
         assert first["strategy_status"] == "live_paper_active"
         assert first["market_bar"]["timestamp"] == timestamps[2].isoformat()
+        assert "paths" not in first["alpha_forecast"]
+        assert "terminal_return_samples" not in (
+            first["alpha_forecast"]["summary"]["uncertainty"]
+        )
+        forecast_event = next(
+            event for event in audit.events
+            if event.event_type == "paper_forecast"
+        )
+        assert "paths" not in forecast_event.payload
+        assert "terminal_return_samples" not in (
+            forecast_event.payload["summary"]["uncertainty"]
+        )
         assert forecaster.forecast_calls == 1
         assert len(trigger_calls) == 1
         assert trigger_calls[0][2]["spread"] == pytest.approx(0.01003)

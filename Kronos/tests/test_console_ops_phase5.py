@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from console.api.app import AUTH_TOKEN_ENV, RISK_SECRET_ENV, create_app
 from services.agents.trigger_agent import TradeProposal
+from services.audit.audit_service import AuditService
 from services.execution.oms import InvalidApprovalError, MockBroker, OrderManagementSystem, OrderState
 from services.risk.risk_gate import RiskContext, RiskGate
 
@@ -187,6 +188,41 @@ def test_audit_search_and_verify_report_exact_broken_link(ops_console):
     assert broken.json()["files"][0]["first_broken_line"] == 1
     events = client.get("/api/audit/events", headers=headers)
     assert any(event["source_status"] == "broken" for event in events.json()["events"]), events.json()
+
+
+def test_audit_events_cache_reuses_verified_prefix_and_refreshes_appends(
+    ops_console,
+    monkeypatch,
+):
+    client, application, headers = ops_console
+    verify_load_count = 0
+    original_load = AuditService._load_and_verify
+
+    def count_loads(audit_service):
+        nonlocal verify_load_count
+        verify_load_count += 1
+        return original_load(audit_service)
+
+    monkeypatch.setattr(AuditService, "_load_and_verify", count_loads)
+
+    first = client.get("/api/audit/events", headers=headers)
+    second = client.get("/api/audit/events", headers=headers)
+    assert first.status_code == second.status_code == 200
+    assert verify_load_count == 1
+
+    application.state.control_plane.audit.record(
+        "A6",
+        "incremental_cache_fixture",
+        {"message": "appended audit event"},
+        run_id="console-control-plane",
+    )
+    refreshed = client.get("/api/audit/events", headers=headers)
+    assert refreshed.status_code == 200
+    assert refreshed.json()["total"] == 1
+    assert refreshed.json()["events"][0]["event_type"] == (
+        "incremental_cache_fixture"
+    )
+    assert verify_load_count == 1
 
 
 def test_kill_switch_cancels_orders_flattens_positions_and_blocks_replays(ops_console):

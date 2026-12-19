@@ -31,8 +31,8 @@ from .analytics import (
 )
 from .control_plane import (
     CONTROL_RUN_ID,
+    AuditRecordCache,
     ConsoleControlPlane,
-    read_audit_records,
     risk_limits_from_values,
     verify_audit_file,
 )
@@ -79,6 +79,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_RUNS_DIR = PROJECT_ROOT / "runs"
 DEFAULT_UI_ORIGIN = "http://127.0.0.1:5173"
+LOCAL_DEV_UI_ORIGINS = (
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+)
 AUTH_TOKEN_ENV = "KRONOS_CONSOLE_AUTH_TOKEN"
 RISK_SECRET_ENV = "KRONOS_RISK_HMAC_KEY"
 LOOPBACK_HOST = "127.0.0.1"
@@ -112,6 +116,7 @@ def create_app(
         audit_path=audit_path,
         kill_switch_path=resolved_runs_dir / "KILL_SWITCH.flag",
     )
+    audit_record_cache = AuditRecordCache()
     active_replay_executor = replay_executor
     if active_replay_executor is None:
         def default_replay_executor(
@@ -162,11 +167,12 @@ def create_app(
     application.state.run_store = run_store
     application.state.job_manager = job_manager
     application.state.control_plane = control_plane
+    application.state.audit_record_cache = audit_record_cache
     application.state.data_dir = resolved_data_dir
     application.state.live_venue_access = False
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=[configured_origin],
+        allow_origins=_allowed_ui_origins(configured_origin),
         allow_credentials=False,
         allow_methods=["GET", "POST"],
         allow_headers=[
@@ -778,7 +784,7 @@ def create_app(
         matching: list[AuditEventItem] = []
         issues: list[AuditSourceIssue] = []
         for source_run_id, path in audit_sources():
-            records, chain_status, error = read_audit_records(path)
+            records, chain_status, error = audit_record_cache.read(path)
             if error:
                 issues.append(AuditSourceIssue(run_id=source_run_id, message=error))
             for record in records:
@@ -1023,6 +1029,13 @@ def _validate_ui_origin(origin: str) -> None:
         or parts.password
     ):
         raise ValueError("UI origin must be one explicit HTTP(S) origin")
+
+
+def _allowed_ui_origins(configured_origin: str) -> list[str]:
+    normalized_origin = configured_origin.rstrip("/")
+    if normalized_origin in LOCAL_DEV_UI_ORIGINS:
+        return list(LOCAL_DEV_UI_ORIGINS)
+    return [normalized_origin]
 
 
 app = create_app()

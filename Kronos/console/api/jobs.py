@@ -93,10 +93,58 @@ class JobManager:
         self.replay_executor = replay_executor
         self._lock = threading.RLock()
         self._jobs: dict[str, _Job] = {}
+        self._recover_orphaned_jobs()
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="kronos-console-replay",
         )
+
+    def _recover_orphaned_jobs(self) -> None:
+        for record in self.run_store.list():
+            if record.get("status") not in {"queued", "running"}:
+                continue
+            job_id = record.get("run_id")
+            if not isinstance(job_id, str):
+                raise ValueError("Persisted replay job has no valid run_id")
+            created_at = self._stored_datetime(record.get("created_at"), "created_at")
+            failed_record = self.run_store.update(
+                job_id,
+                status="failed",
+                error_code="interrupted_by_restart",
+            )
+            updated_at = self._stored_datetime(
+                failed_record.get("updated_at"),
+                "updated_at",
+            )
+            job = _Job(
+                job_id=job_id,
+                status="failed",
+                progress=0,
+                created_at=created_at,
+                updated_at=updated_at,
+                error_code="interrupted_by_restart",
+            )
+            self._emit(
+                job,
+                "failed",
+                "Replay interrupted by console API restart",
+                0,
+            )
+            self._jobs[job_id] = job
+
+    @staticmethod
+    def _stored_datetime(value: Any, field_name: str) -> datetime:
+        if not isinstance(value, str):
+            raise ValueError(f"Persisted replay job {field_name} is invalid")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError(
+                f"Persisted replay job {field_name} is invalid"
+            ) from error
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
 
     def submit(self, request: ReplayJobRequest) -> ReplayJobResponse:
         job_id = uuid.uuid4().hex

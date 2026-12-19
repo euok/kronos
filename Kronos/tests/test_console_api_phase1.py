@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import time
 
@@ -8,7 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from console.api.app import AUTH_TOKEN_ENV, RISK_SECRET_ENV, create_app
+from console.api.jobs import JobManager
 from console.api.openapi import generate_openapi
+from console.api.storage import RunStore
 
 
 CONSOLE_TOKEN = "console-test-token-that-is-at-least-thirty-two-bytes"
@@ -335,14 +338,17 @@ def test_artifact_endpoints_return_explicit_unavailable_and_validate_pagination(
 
 def test_cors_allows_only_the_configured_loopback_ui_origin(console):
     client, _ = console
-    allowed = client.options(
-        "/api/jobs/replay",
-        headers={
-            "Origin": "http://127.0.0.1:5173",
-            "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "authorization,x-csrf-token",
-        },
-    )
+    allowed = [
+        client.options(
+            "/api/jobs/replay",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,x-csrf-token",
+            },
+        )
+        for origin in ("http://127.0.0.1:5173", "http://localhost:5173")
+    ]
     rejected = client.options(
         "/api/jobs/replay",
         headers={
@@ -352,10 +358,68 @@ def test_cors_allows_only_the_configured_loopback_ui_origin(console):
         },
     )
 
-    assert allowed.headers["access-control-allow-origin"] == (
-        "http://127.0.0.1:5173"
-    )
+    assert [
+        response.headers["access-control-allow-origin"]
+        for response in allowed
+    ] == ["http://127.0.0.1:5173", "http://localhost:5173"]
     assert "access-control-allow-origin" not in rejected.headers
+
+
+def test_cors_accepts_both_local_origins_when_localhost_is_configured(tmp_path):
+    application = create_app(
+        token=CONSOLE_TOKEN,
+        runs_dir=tmp_path / "runs",
+        data_dir=tmp_path / "data",
+        ui_origin="http://localhost:5173",
+    )
+    with TestClient(application) as client:
+        for origin in ("http://127.0.0.1:5173", "http://localhost:5173"):
+            response = client.options(
+                "/api/jobs/replay",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert response.headers["access-control-allow-origin"] == origin
+
+
+def test_job_manager_marks_persisted_active_jobs_interrupted(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    created_at = datetime.now(timezone.utc).isoformat()
+    run_ids = ("a" * 32, "b" * 32)
+    for run_id, status in zip(run_ids, ("queued", "running")):
+        store.create(
+            run_id,
+            {
+                "run_id": run_id,
+                "status": status,
+                "created_at": created_at,
+                "updated_at": created_at,
+                "error_code": None,
+                "result_file": None,
+            },
+        )
+
+    def unexpected_replay(*_args):
+        raise AssertionError("Recovered jobs must not be re-executed")
+
+    manager = JobManager(store, unexpected_replay)
+    try:
+        for run_id in run_ids:
+            response = manager.get(run_id)
+            persisted = store.get(run_id)
+            events, terminal = manager.events_after(run_id, 0)
+            assert response.status == "failed"
+            assert response.error_code == "interrupted_by_restart"
+            assert persisted is not None
+            assert persisted["status"] == "failed"
+            assert persisted["error_code"] == "interrupted_by_restart"
+            assert terminal is True
+            assert len(events) == 1
+            assert events[0].event_type == "failed"
+    finally:
+        manager.shutdown()
 
 
 def test_replay_job_fails_closed_without_risk_hmac_key(console, monkeypatch):

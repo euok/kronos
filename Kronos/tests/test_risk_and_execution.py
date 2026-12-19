@@ -107,6 +107,22 @@ def test_risk_gate_sizes_positions_from_stop_distance_and_signs_approval():
     assert risk_gate.verify_approval(result.approval, now=NOW)
 
 
+def test_portfolio_var_es_requires_more_than_one_return_observation():
+    risk_gate = gate()
+
+    with pytest.raises(ValueError, match="at least 2 observations"):
+        risk_gate._portfolio_var_es(
+            context(portfolio_returns=(-0.001,)),
+            proposed_loss=250.0,
+        )
+
+    result = approve(
+        risk_gate,
+        context_data=context(portfolio_returns=(-0.001, 0.001)),
+    )
+    assert result.approved
+
+
 def test_risk_gate_includes_existing_open_position_risk_in_var_and_es():
     risk_gate = gate(
         limits=RiskLimits(

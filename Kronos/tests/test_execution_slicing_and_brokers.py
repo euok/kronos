@@ -63,7 +63,7 @@ def make_approval(
             orders_last_minute=0,
             reference_price=entry,
             now=now,
-            portfolio_returns=(0.0,),
+            portfolio_returns=(0.0, 0.0),
             data_timestamp=now,
             heartbeat_timestamp=now,
         ),

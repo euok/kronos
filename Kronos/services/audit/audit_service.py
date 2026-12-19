@@ -106,6 +106,13 @@ class AuditService:
         self.path = Path(path) if path is not None else None
         self._lock = threading.RLock()
         self._events: list[AuditEvent] = []
+        self._verified_event_count = 0
+        self._verified_event_hash = GENESIS_HASH
+        self._file_offset = 0
+        self._file_line_number = 0
+        self._file_identity: tuple[int, int] | None = None
+        self._file_mtime_ns: int | None = None
+        self._file_ctime_ns: int | None = None
         if self.path is not None:
             if self.path.exists():
                 self._load_and_verify()
@@ -149,6 +156,8 @@ class AuditService:
             allow_nan=False,
         )
         with self._lock:
+            if self.path is not None:
+                self.refresh()
             previous_hash = self._events[-1].event_hash if self._events else GENESIS_HASH
             unsigned = {
                 "sequence": len(self._events) + 1,
@@ -218,8 +227,26 @@ class AuditService:
 
     def verify_chain(self) -> bool:
         with self._lock:
-            previous_hash = GENESIS_HASH
-            for expected_sequence, event in enumerate(self._events, start=1):
+            if self.path is not None:
+                try:
+                    self.refresh()
+                except (OSError, TypeError, ValueError):
+                    return False
+            if (
+                self._verified_event_count > len(self._events)
+                or (
+                    self._verified_event_count
+                    and self._events[self._verified_event_count - 1].event_hash
+                    != self._verified_event_hash
+                )
+            ):
+                self._verified_event_count = 0
+                self._verified_event_hash = GENESIS_HASH
+
+            previous_hash = self._verified_event_hash
+            for index in range(self._verified_event_count, len(self._events)):
+                expected_sequence = index + 1
+                event = self._events[index]
                 if (
                     event.sequence != expected_sequence
                     or event.previous_hash != previous_hash
@@ -227,45 +254,131 @@ class AuditService:
                 ):
                     return False
                 previous_hash = event.event_hash
+            self._verified_event_count = len(self._events)
+            self._verified_event_hash = previous_hash
             return True
 
     def _load_and_verify(self) -> None:
         if self.path is None:
             return
-        previous_hash = GENESIS_HASH
-        with self.path.open("r", encoding="utf-8") as audit_file:
-            for line_number, line in enumerate(audit_file, start=1):
-                if not line.strip():
-                    continue
-                try:
-                    stored = json.loads(line)
-                    event = AuditEvent(
-                        sequence=int(stored["sequence"]),
-                        timestamp=self._coerce_timestamp(stored["timestamp"]),
-                        run_id=stored["run_id"],
-                        decision_id=stored["decision_id"],
-                        component=stored["component"],
-                        event_type=stored["event_type"],
-                        payload_json=stored["payload_json"],
-                        latency_ms=stored["latency_ms"],
-                        previous_hash=stored["previous_hash"],
-                        event_hash=stored["event_hash"],
+        self._events.clear()
+        self._verified_event_count = 0
+        self._verified_event_hash = GENESIS_HASH
+        self._file_offset = 0
+        self._file_line_number = 0
+        self._file_identity = None
+        self._file_mtime_ns = None
+        self._file_ctime_ns = None
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Verify and index any complete audit records appended since the last read."""
+        if self.path is None:
+            return
+        with self._lock:
+            stat = self.path.stat()
+            identity = (stat.st_dev, stat.st_ino)
+            replaced = (
+                self._file_identity is not None
+                and identity != self._file_identity
+            )
+            rewritten = (
+                self._file_identity is not None
+                and stat.st_size == self._file_offset
+                and (
+                    (
+                        self._file_mtime_ns is not None
+                        and stat.st_mtime_ns != self._file_mtime_ns
                     )
-                except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-                    raise ValueError(
-                        f"Invalid audit record at line {line_number}"
-                    ) from error
-                if (
-                    event.sequence != len(self._events) + 1
-                    or event.previous_hash != previous_hash
-                    or event.event_hash != self._hash(self._unsigned_fields(event))
-                ):
-                    raise ValueError(f"Audit hash-chain verification failed at line {line_number}")
-                parsed_payload = json.loads(event.payload_json)
-                if not isinstance(parsed_payload, dict):
-                    raise ValueError(f"Invalid audit payload at line {line_number}")
-                self._events.append(event)
-                previous_hash = event.event_hash
+                    or (
+                        self._file_ctime_ns is not None
+                        and stat.st_ctime_ns != self._file_ctime_ns
+                    )
+                )
+            )
+            if (
+                self._file_identity is None
+                or replaced
+                or stat.st_size < self._file_offset
+                or rewritten
+            ):
+                self._events.clear()
+                self._verified_event_count = 0
+                self._verified_event_hash = GENESIS_HASH
+                self._file_offset = 0
+                self._file_line_number = 0
+                self._file_identity = identity
+                self._file_mtime_ns = None
+                self._file_ctime_ns = None
+
+            if stat.st_size == self._file_offset:
+                self._file_mtime_ns = stat.st_mtime_ns
+                self._file_ctime_ns = stat.st_ctime_ns
+                return
+
+            with self.path.open("rb") as audit_file:
+                audit_file.seek(self._file_offset)
+                while True:
+                    raw_line = audit_file.readline()
+                    if not raw_line:
+                        break
+                    line_number = self._file_line_number + 1
+                    next_offset = audit_file.tell()
+                    if not raw_line.strip():
+                        self._file_line_number = line_number
+                        self._file_offset = next_offset
+                        continue
+                    try:
+                        stored = json.loads(raw_line.decode("utf-8"))
+                        event = AuditEvent(
+                            sequence=int(stored["sequence"]),
+                            timestamp=self._coerce_timestamp(stored["timestamp"]),
+                            run_id=stored["run_id"],
+                            decision_id=stored["decision_id"],
+                            component=stored["component"],
+                            event_type=stored["event_type"],
+                            payload_json=stored["payload_json"],
+                            latency_ms=stored["latency_ms"],
+                            previous_hash=stored["previous_hash"],
+                            event_hash=stored["event_hash"],
+                        )
+                    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+                        raise ValueError(
+                            f"Invalid audit record at line {line_number}"
+                        ) from error
+                    previous_hash = (
+                        self._events[-1].event_hash
+                        if self._events
+                        else GENESIS_HASH
+                    )
+                    if (
+                        event.sequence != len(self._events) + 1
+                        or event.previous_hash != previous_hash
+                        or event.event_hash != self._hash(
+                            self._unsigned_fields(event)
+                        )
+                    ):
+                        raise ValueError(
+                            f"Audit hash-chain verification failed at line {line_number}"
+                        )
+                    try:
+                        parsed_payload = json.loads(event.payload_json)
+                    except (TypeError, ValueError) as error:
+                        raise ValueError(
+                            f"Invalid audit payload at line {line_number}"
+                        ) from error
+                    if not isinstance(parsed_payload, dict):
+                        raise ValueError(
+                            f"Invalid audit payload at line {line_number}"
+                        )
+                    self._events.append(event)
+                    self._verified_event_count = len(self._events)
+                    self._verified_event_hash = event.event_hash
+                    self._file_line_number = line_number
+                    self._file_offset = next_offset
+            self._file_identity = identity
+            self._file_mtime_ns = stat.st_mtime_ns
+            self._file_ctime_ns = stat.st_ctime_ns
 
     def _append_to_file(self, event: AuditEvent) -> None:
         if self.path is None:
@@ -280,10 +393,24 @@ class AuditService:
             ensure_ascii=False,
             allow_nan=False,
         )
-        with self.path.open("a", encoding="utf-8", newline="\n") as audit_file:
-            audit_file.write(serialized + "\n")
+        with self.path.open("r+b") as audit_file:
+            audit_file.seek(0, os.SEEK_END)
+            if audit_file.tell():
+                audit_file.seek(-1, os.SEEK_END)
+                if audit_file.read(1) != b"\n":
+                    audit_file.seek(0, os.SEEK_END)
+                    audit_file.write(b"\n")
+                else:
+                    audit_file.seek(0, os.SEEK_END)
+            audit_file.write((serialized + "\n").encode("utf-8"))
             audit_file.flush()
             os.fsync(audit_file.fileno())
+        stat = self.path.stat()
+        self._file_offset = stat.st_size
+        self._file_line_number += 1
+        self._file_identity = (stat.st_dev, stat.st_ino)
+        self._file_mtime_ns = stat.st_mtime_ns
+        self._file_ctime_ns = stat.st_ctime_ns
 
     @staticmethod
     def _coerce_timestamp(value: datetime | str | None) -> datetime:

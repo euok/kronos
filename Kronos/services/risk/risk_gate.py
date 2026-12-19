@@ -75,6 +75,9 @@ class RiskMode(str, Enum):
     REDUCE_ONLY = "REDUCE_ONLY"
 
 
+MIN_PORTFOLIO_RETURN_SAMPLES = 2
+
+
 @dataclass(frozen=True)
 class RiskLimits:
     min_risk_pct: float = 0.0025
@@ -519,8 +522,13 @@ class RiskGate:
         proposed_loss: float,
     ) -> tuple[float, float]:
         returns = np.asarray(context.portfolio_returns, dtype=float)
-        if returns.ndim != 1 or returns.size == 0:
-            raise ValueError("portfolio_returns must contain at least one observation")
+        if returns.ndim != 1:
+            raise ValueError("portfolio_returns must be a one-dimensional sequence")
+        if returns.size < MIN_PORTFOLIO_RETURN_SAMPLES:
+            raise ValueError(
+                "portfolio_returns must contain at least "
+                f"{MIN_PORTFOLIO_RETURN_SAMPLES} observations"
+            )
         if not np.isfinite(returns).all():
             raise ValueError("portfolio_returns must contain only finite values")
         losses = -returns * context.equity

@@ -65,11 +65,33 @@ class MockForecaster:
         return {
             "entry_price": entry,
             "model_fingerprint": "test-model-fingerprint",
+            "paths": [
+                pd.DataFrame(
+                    {
+                        "close": [entry + 0.1, entry + 0.2],
+                    }
+                )
+            ],
             "summary": {
                 "confidence_score": 0.9,
+                "calibration_observation_count": 8,
+                "horizons": [
+                    {
+                        "cumulative_return_quantiles": {
+                            "q10": -0.01,
+                            "q50": 0.0,
+                            "q90": 0.01,
+                        },
+                        "calibrated_cumulative_return_interval": {
+                            "lower": -0.02,
+                            "upper": 0.02,
+                        },
+                    }
+                ],
                 "path_summary": {
                     "terminal_close_mean": entry + 1.0,
                     "terminal_return_std": 0.001,
+                    "terminal_return_samples": [-0.01, 0.0, 0.01],
                 },
             },
         }
@@ -182,6 +204,16 @@ def test_end_to_end_replay_audits_each_component_and_reports_performance(tmp_pat
         assert replay_started.payload["seed"] == 314
         assert replay_started.payload["model_identifier"] == "test-model-id"
         assert replay_started.payload["tokenizer_identifier"] == "test-tokenizer-id"
+        forecast_event = next(
+            event for event in run_events
+            if event.component == "A1" and event.event_type == "forecast"
+        )
+        assert "paths" not in forecast_event.payload
+        assert "terminal_return_samples" not in forecast_event.payload["summary"]["uncertainty"]
+        assert forecast_event.payload["summary"]["bands"][0]["q10_price"] < (
+            forecast_event.payload["entry_price"]
+        )
+        assert forecast_event.payload["summary"]["uncertainty"]["terminal_return_std"] == 0.001
         exit_events = [
             event
             for event in run_events
@@ -387,6 +419,30 @@ def test_audit_records_are_immutable_hash_chained_and_reloadable(tmp_path):
     assert reloaded.verify_chain()
 
 
+def test_audit_chain_verification_hashes_only_new_events(tmp_path, monkeypatch):
+    audit = AuditService(tmp_path / "incremental-audit.jsonl")
+    hash_calls = 0
+    original_hash = AuditService._hash
+
+    def count_hash(unsigned_fields):
+        nonlocal hash_calls
+        hash_calls += 1
+        return original_hash(unsigned_fields)
+
+    monkeypatch.setattr(AuditService, "_hash", staticmethod(count_hash))
+    audit.record("A1", "first", {}, run_id="run")
+    assert audit.verify_chain()
+
+    audit.record("A1", "second", {}, run_id="run")
+    calls_before_verify = hash_calls
+    assert audit.verify_chain()
+    assert hash_calls == calls_before_verify + 1
+
+    calls_before_repeat = hash_calls
+    assert audit.verify_chain()
+    assert hash_calls == calls_before_repeat
+
+
 def test_audit_rejects_tampered_persistent_log(tmp_path):
     path = tmp_path / "tampered.jsonl"
     audit = AuditService(path)
@@ -395,6 +451,7 @@ def test_audit_rejects_tampered_persistent_log(tmp_path):
     stored["payload_json"] = '{"close":101.0}'
     path.write_text(json.dumps(stored), encoding="utf-8")
 
+    assert audit.verify_chain() is False
     with pytest.raises(ValueError, match="hash-chain verification failed"):
         AuditService(path)
 

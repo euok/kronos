@@ -502,7 +502,7 @@ def read_audit_records(path: Path) -> tuple[list[dict[str, Any]], str, str | Non
         return records, "intact", None
     except FileNotFoundError:
         return records, "unavailable", "Audit file is missing"
-    except (OSError, ValueError) as error:
+    except (OSError, TypeError, ValueError) as error:
         match = re.search(r"line (\d+)", str(error))
         broken_line = int(match.group(1)) if match else None
         try:
@@ -526,9 +526,19 @@ def read_audit_records(path: Path) -> tuple[list[dict[str, Any]], str, str | Non
                             "previous_hash": stored["previous_hash"],
                             "event_hash": stored["event_hash"],
                             "payload": payload,
-                            "_source_status": "broken" if broken_line == line_number else "intact",
+                            "_source_status": (
+                                "broken"
+                                if broken_line is None or line_number >= broken_line
+                                else "intact"
+                            ),
                         })
-                    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    except (
+                        AttributeError,
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                        json.JSONDecodeError,
+                    ):
                         continue
         except OSError as read_error:
             return records, "unavailable", str(read_error)
@@ -537,6 +547,102 @@ def read_audit_records(path: Path) -> tuple[list[dict[str, Any]], str, str | Non
                 if int(record["sequence"]) >= broken_line:
                     record["_source_status"] = "broken"
         return records, "broken", str(error)
+
+
+@dataclass
+class _AuditReadCacheEntry:
+    signature: tuple[int, int, int, int, int]
+    records: list[dict[str, Any]]
+    chain_status: str
+    error: str | None
+    audit: AuditService | None
+
+
+class AuditRecordCache:
+    """Cache parsed audit records and incrementally verify append-only updates."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._entries: dict[Path, _AuditReadCacheEntry] = {}
+
+    def read(self, path: Path) -> tuple[list[dict[str, Any]], str, str | None]:
+        resolved_path = Path(path).resolve()
+        try:
+            stat = resolved_path.stat()
+        except OSError:
+            with self._lock:
+                self._entries.pop(resolved_path, None)
+            return read_audit_records(resolved_path)
+
+        signature = self._signature(stat)
+        with self._lock:
+            cached = self._entries.get(resolved_path)
+            if cached is not None and cached.signature == signature:
+                return list(cached.records), cached.chain_status, cached.error
+
+            if (
+                cached is not None
+                and cached.audit is not None
+                and cached.signature[:2] == signature[:2]
+                and signature[2] > cached.signature[2]
+            ):
+                existing_count = len(cached.records)
+                try:
+                    cached.audit.refresh()
+                except (OSError, TypeError, ValueError):
+                    records, chain_status, error = read_audit_records(resolved_path)
+                    cached = _AuditReadCacheEntry(
+                        signature=signature,
+                        records=records,
+                        chain_status=chain_status,
+                        error=error,
+                        audit=None,
+                    )
+                else:
+                    cached.records.extend(
+                        event.to_dict()
+                        for event in cached.audit.events[existing_count:]
+                    )
+                    cached.signature = signature
+                    return list(cached.records), "intact", None
+
+            if cached is None or cached.signature != signature:
+                try:
+                    audit = AuditService(resolved_path)
+                    records = [event.to_dict() for event in audit.events]
+                    cached = _AuditReadCacheEntry(
+                        signature=signature,
+                        records=records,
+                        chain_status="intact",
+                        error=None,
+                        audit=audit,
+                    )
+                except (OSError, TypeError, ValueError):
+                    records, chain_status, error = read_audit_records(
+                        resolved_path
+                    )
+                    cached = _AuditReadCacheEntry(
+                        signature=signature,
+                        records=records,
+                        chain_status=chain_status,
+                        error=error,
+                        audit=None,
+                    )
+
+            self._entries[resolved_path] = cached
+            return list(cached.records), cached.chain_status, cached.error
+
+    @staticmethod
+    def _signature(
+        stat: os.stat_result,
+    ) -> tuple[int, int, int, int, int]:
+        return (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
 
 
 def verify_audit_file(run_id: str, path: Path) -> dict[str, Any]:
@@ -570,6 +676,7 @@ def verify_audit_file(run_id: str, path: Path) -> dict[str, Any]:
 
 __all__ = [
     "CONTROL_RUN_ID",
+    "AuditRecordCache",
     "ConsoleControlPlane",
     "read_audit_records",
     "risk_limits_from_values",

@@ -778,20 +778,15 @@ class LiveCycleProvider:
                     ),
                     pred_len=self.pred_len,
                 )
-                alpha_forecast = {
-                    "entry_price": forecast.get("entry_price"),
-                    "summary": forecast.get("summary", {}),
-                }
+                alpha_forecast = summarize_forecast_for_audit(
+                    forecast,
+                    future_index,
+                    fallback_price=float(history["close"].iloc[-1]),
+                )
                 self.audit.record(
                     "A1",
                     "paper_forecast",
-                    {
-                        "entry_price": forecast.get("entry_price"),
-                        "model_fingerprint": forecast.get("model_fingerprint"),
-                        "n_paths": forecast.get("n_paths"),
-                        "pred_len": forecast.get("pred_len"),
-                        "summary": forecast.get("summary", {}),
-                    },
+                    alpha_forecast,
                     run_id=self.run_id,
                     decision_id=decision_id,
                     timestamp=timestamp,
@@ -1325,21 +1320,67 @@ def _forecast_artifact(
                     "conformal_upper_price": None,
                 }
             )
-    return {
+    uncertainty = {}
+    if isinstance(summary.get("path_summary"), Mapping):
+        uncertainty = {
+            key: value.item() if isinstance(value, np.generic) else value
+            for key, value in summary["path_summary"].items()
+            if isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.bool_))
+            and math.isfinite(float(value))
+        }
+    artifact = {
         "bands": bands,
         "calibration_observation_count": (
             int(calibration_count)
             if isinstance(calibration_count, (int, float))
             else None
         ),
-        "uncertainty": {
-            key: value
-            for key, value in summary.get("path_summary", {}).items()
-            if key != "terminal_return_samples"
-        }
-        if isinstance(summary.get("path_summary"), Mapping)
-        else {},
+        "uncertainty": uncertainty,
     }
+    return artifact
+
+
+def summarize_forecast_for_audit(
+    forecast: Mapping[str, Any],
+    future_timestamps: pd.Index,
+    *,
+    fallback_price: float,
+) -> dict[str, Any]:
+    """Keep scalar forecast metadata and quantile summaries, not sampled paths."""
+    compact_summary = _forecast_artifact(
+        forecast,
+        future_timestamps,
+        fallback_price=fallback_price,
+    )
+    raw_summary = forecast.get("summary")
+    if isinstance(raw_summary, Mapping):
+        for key in ("path_count", "confidence_score"):
+            value = raw_summary.get(key)
+            if (
+                isinstance(value, (int, float, np.integer, np.floating))
+                and not isinstance(value, (bool, np.bool_))
+                and math.isfinite(float(value))
+            ):
+                compact_summary[key] = (
+                    value.item() if isinstance(value, np.generic) else value
+                )
+    audit_forecast: dict[str, Any] = {
+        "entry_price": float(forecast.get("entry_price", fallback_price)),
+        "summary": compact_summary,
+    }
+    for key in (
+        "model_fingerprint",
+        "model_version",
+        "n_paths",
+        "pred_len",
+    ):
+        value = forecast.get(key)
+        if isinstance(value, (str, int, float)) and (
+            not isinstance(value, float) or math.isfinite(value)
+        ):
+            audit_forecast[key] = value
+    return audit_forecast
 
 
 def _risk_checks(
@@ -2077,7 +2118,11 @@ class ReplayRunner:
             self.audit.record(
                 "A1",
                 "forecast",
-                forecast,
+                summarize_forecast_for_audit(
+                    forecast,
+                    future_timestamps,
+                    fallback_price=float(history["close"].iloc[-1]),
+                ),
                 run_id=run_id,
                 decision_id=decision_id,
                 timestamp=now,
@@ -2682,4 +2727,5 @@ __all__ = [
     "get_live_cycle_provider",
     "get_soak_cycle_provider",
     "load_market_data",
+    "summarize_forecast_for_audit",
 ]
