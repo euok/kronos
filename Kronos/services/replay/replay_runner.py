@@ -1374,6 +1374,7 @@ def summarize_forecast_for_audit(
         "model_version",
         "n_paths",
         "pred_len",
+        "stochastic_probe",
     ):
         value = forecast.get(key)
         if isinstance(value, (str, int, float)) and (

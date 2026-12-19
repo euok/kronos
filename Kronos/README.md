@@ -49,6 +49,105 @@
 
 </div>
 
+## Repository Quick Start
+
+This checkout combines the Kronos forecasting model with research, historical
+replay, paper-risk, and operator-console tooling. The console is PAPER/REPLAY
+only; it does not expose live broker order routes.
+
+### Architecture
+
+- `model/` and `finetune_csv/` contain the forecasting model and fine-tuning
+  tools.
+- `services/` contains forecasting, signal, risk, OMS, audit, and replay
+  components.
+- `run_replay.py` and `run_paper_soak.py` provide bounded historical replay
+  and paper-soak entry points.
+- `console/api/` is the FastAPI operations API; `console/ui/` is its React,
+  TypeScript, and Vite frontend. See [`console/README.md`](console/README.md)
+  for the console security model and detailed setup.
+- `webui/` is a retired Flask UI retained only for compatibility tests.
+
+### Local setup and fast tests
+
+Use Python 3.11+ for the console and tests. From the repository root:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+The fast suite also includes compatibility tests for the retired Flask module.
+Install its dependencies only when running those tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r webui\requirements.txt
+.\.venv\Scripts\python.exe -m pytest -q -m "not slow and not network"
+```
+
+The `slow` and `network` markers identify tests excluded from the default CI
+slice. The console UI requires Node.js 22+:
+
+```powershell
+Set-Location console\ui
+npm ci
+npm test
+npm run lint
+npm run build
+```
+
+The build script runs `tsc -b` followed by the Vite production build.
+
+### Console, replay, and paper-soak commands
+
+Set local-only console credentials in PowerShell, then start the loopback API:
+
+```powershell
+$env:KRONOS_CONSOLE_AUTH_TOKEN = (& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
+$env:KRONOS_RISK_HMAC_KEY = (& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))")
+$env:KRONOS_CONSOLE_UI_ORIGIN = "http://127.0.0.1:5173"
+.\.venv\Scripts\python.exe -m console.api
+```
+
+In another terminal, run the frontend from `console\ui` with
+`npm run dev -- --host 127.0.0.1`. For a replay, provide a compatible OHLCV
+CSV; `--max-bars` bounds the input:
+
+```powershell
+.\.venv\Scripts\python.exe run_replay.py --data .\data\historical_prices.csv --max-bars 500
+```
+
+A local mock-broker historical soak can be bounded with:
+
+```powershell
+.\.venv\Scripts\python.exe run_paper_soak.py --cycle-mode historical --broker mock --data .\data\historical_prices.csv --max-cycles 3 --allow-ephemeral-key
+```
+
+Use `--help` on either runner for the available controls. The mock-broker
+example requires no external credentials.
+
+### Docker Compose
+
+Create a local `.env` with independent secrets (never commit it), validate the
+configuration, and start the stack:
+
+```powershell
+$token = (& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))")
+$hmac = (& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))")
+@"
+KRONOS_CONSOLE_AUTH_TOKEN=$token
+KRONOS_RISK_HMAC_KEY=$hmac
+"@ | Set-Content -Encoding ascii .env
+docker compose config --quiet
+docker compose up --build
+```
+
+The UI is served at `http://127.0.0.1:8080` and the API at
+`http://127.0.0.1:8000`. Stop with `docker compose down`; avoid `down -v` if
+you need to preserve the named run and audit volumes.
+
+---
+
 ## 📰 News
 *   🚩 **[2025.11.10]** Kronos has been accpeted by AAAI 2026.
 *   🚩 **[2025.08.17]** We have released the scripts for fine-tuning! Check them out to adapt Kronos to your own tasks.

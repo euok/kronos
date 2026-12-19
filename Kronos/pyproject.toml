@@ -1,0 +1,7 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "slow: computationally expensive tests",
+  "network: tests that download or otherwise require network resources",
+]

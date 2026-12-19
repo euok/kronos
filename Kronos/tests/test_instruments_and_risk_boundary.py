@@ -308,7 +308,7 @@ def test_replay_quantizes_trigger_prices_before_risk_and_oms(tmp_path):
         risk_gate=risk_gate,
         oms=oms,
         audit_service=audit,
-        config=ReplayConfig(lookback=2, pred_len=1),
+        config=ReplayConfig(lookback=3, pred_len=1),
         trigger_evaluator=unquantized_trade,
     )
     try:

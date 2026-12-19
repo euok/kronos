@@ -62,6 +62,7 @@ Desktop.ini
 logs/
 runs/
 /audit/
+webui/prediction_results/
 
 # Environment
 .env
