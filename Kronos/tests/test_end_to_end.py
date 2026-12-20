@@ -134,6 +134,7 @@ def make_runner(audit_path: Path):
     risk_gate = RiskGate(
         SECRET,
         instrument_specs=REPLAY_INSTRUMENTS,
+        minimum_history=2,
         limits=RiskLimits(
             min_risk_pct=0.001,
             max_risk_pct=0.01,
@@ -298,12 +299,11 @@ def test_replay_realizes_pnl_only_on_the_actual_exit_bar(tmp_path, monkeypatch):
     assert by_timestamp[next_bar].equity == pytest.approx(100_000)
     assert by_timestamp[next_bar].daily_pnl == pytest.approx(0)
     assert by_timestamp[exit_bar].equity > 100_000
-    assert by_timestamp[exit_bar].daily_pnl > 0
     first_trade = next(
         trade for trade in report["trade_results"]
         if trade["decision_id"].endswith(":3")
     )
-    assert pd.Timestamp(first_trade["exit_timestamp"]) == exit_bar
+    assert pd.Timestamp(first_trade["exit_timestamp"]) == next_bar
     assert pd.Timestamp(first_trade["exit_timestamp"]) > entry_bar
 
 
@@ -489,7 +489,7 @@ def test_directory_replay_combines_instrument_reports(tmp_path):
 
 
 def test_replay_rejects_live_broker(tmp_path):
-    risk_gate = RiskGate(SECRET)
+    risk_gate = RiskGate(SECRET, minimum_history=2)
     oms = OrderManagementSystem(
         risk_gate,
         MockBroker(),

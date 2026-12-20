@@ -52,6 +52,7 @@ def _gate_and_oms(*, auto_fill=True):
     gate = RiskGate(
         SECRET,
         instrument_specs=TEST_INSTRUMENTS,
+        minimum_history=2,
         limits=RiskLimits(
             min_risk_pct=0.001,
             max_risk_pct=0.01,
@@ -261,7 +262,7 @@ def test_historical_mock_provider_loops_and_publishes_bar_telemetry(tmp_path):
 
 
 def test_standard_provider_factory_loads_through_paper_soak_plugin_path(tmp_path):
-    gate = RiskGate(SECRET)
+    gate = RiskGate(SECRET, minimum_history=2)
     oms = OrderManagementSystem(
         gate,
         MockBroker(auto_fill=False),
@@ -845,7 +846,7 @@ def test_webui_reconciliation_reset_requires_latched_halt_and_clean_sync(
 ):
     webui = importlib.import_module("webui.app")
     monkeypatch.delenv("KRONOS_OPS_CONTROL_TOKEN", raising=False)
-    gate = RiskGate(SECRET, instrument_specs=TEST_INSTRUMENTS)
+    gate = RiskGate(SECRET, instrument_specs=TEST_INSTRUMENTS, minimum_history=2)
 
     class BrokerWithConsistentPosition(MockBroker):
         def list_positions(self):

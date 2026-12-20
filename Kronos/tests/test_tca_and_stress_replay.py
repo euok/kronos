@@ -114,7 +114,7 @@ def test_slippage_calibrator_gates_clamps_rolls_back_and_is_policy_isolated():
     with pytest.raises(RuntimeError, match="No slippage calibration snapshot"):
         calibrator.rollback()
 
-    risk_gate = RiskGate(SECRET, instrument_specs=STRESS_INSTRUMENTS)
+    risk_gate = RiskGate(SECRET, instrument_specs=STRESS_INSTRUMENTS, minimum_history=2)
     original_limits = risk_gate.limits
     assert not hasattr(calibrator, "risk_gate")
     assert not hasattr(calibrator, "kill_switch_thresholds")
@@ -222,6 +222,7 @@ def _stress_runner(audit_path):
     risk_gate = RiskGate(
         SECRET,
         instrument_specs=STRESS_INSTRUMENTS,
+        minimum_history=2,
         limits=RiskLimits(
             min_risk_pct=0.001,
             max_risk_pct=0.01,

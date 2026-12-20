@@ -33,7 +33,7 @@ def ops_console(tmp_path, monkeypatch):
 
 
 def _active_oms():
-    risk_gate = RiskGate(RISK_KEY)
+    risk_gate = RiskGate(RISK_KEY, minimum_history=2)
     broker = MockBroker(auto_fill=False)
     oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
     now = datetime.now(timezone.utc)

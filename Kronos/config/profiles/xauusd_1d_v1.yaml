@@ -1,0 +1,8 @@
+name: xauusd_1d_v1
+symbol: XAU/USD
+timeframe: 1d
+lookback: 400
+pred_len: 120
+risk_window: 250
+n_paths: 30
+spread_bps: 1.0

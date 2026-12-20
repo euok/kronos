@@ -36,6 +36,7 @@ from services.execution.oms import MockBroker, OrderManagementSystem
 from services.forecaster_service import KronosForecaster as ForecasterService
 from services.replay.replay_runner import ReplayConfig, ReplayRunner, load_market_data
 from services.risk.risk_gate import RiskGate, RiskLimits
+from services.strategy_profile import StrategyProfile
 
 
 INITIAL_EQUITY = 100_000.0
@@ -78,7 +79,15 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--lookback", type=int, default=400)
     parser.add_argument("--pred-len", type=int, default=120)
+    parser.add_argument("--risk-window", type=int, default=250)
+    parser.add_argument("--timeframe", choices=("1m","5m","15m","30m","1h","4h","1d"), default="1d")
+    parser.add_argument("--bar-timestamp-convention", choices=("start","end"), default="start")
     parser.add_argument("--n-paths", type=int, default=30)
+    parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "config" / "profiles" / "xauusd_1d_v1.yaml")
+    parser.add_argument("--override", action="append", default=[], help="Explicit profile override (key=value)")
+    events = parser.add_mutually_exclusive_group()
+    events.add_argument("--events", action="store_true", help="Require and apply event calendar")
+    events.add_argument("--no-events", action="store_true", help="Replay with explicit no-events mode")
     parser.add_argument("--seed", type=int, default=42, help="Replay RNG seed")
     parser.add_argument(
         "--max-data-age-seconds",
@@ -293,6 +302,62 @@ def _replay_window_count(
     return len(range(lookback, rows - pred_len + 1, stride))
 
 
+def _timeframe_timedelta(timeframe: str) -> pd.Timedelta:
+    return {
+        "1m": pd.Timedelta(minutes=1),
+        "5m": pd.Timedelta(minutes=5),
+        "15m": pd.Timedelta(minutes=15),
+        "30m": pd.Timedelta(minutes=30),
+        "1h": pd.Timedelta(hours=1),
+        "4h": pd.Timedelta(hours=4),
+        "1d": pd.Timedelta(days=1),
+    }[timeframe]
+
+
+def normalize_replay_timestamps(
+    frame: pd.DataFrame,
+    *,
+    timeframe: str,
+    bar_timestamp_convention: str,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    if not isinstance(frame.index, pd.DatetimeIndex):
+        raise ValueError("Replay frame must have a DatetimeIndex")
+    if not frame.index.is_monotonic_increasing:
+        raise ValueError("Replay timestamps must be monotonic")
+    if frame.index.has_duplicates:
+        raise ValueError("Replay timestamps must be unique")
+    normalized = frame.copy()
+    if bar_timestamp_convention == "end":
+        normalized.index = pd.DatetimeIndex(
+            normalized.index - _timeframe_timedelta(timeframe),
+            name="timestamps",
+        )
+        if not normalized.index.is_monotonic_increasing or normalized.index.has_duplicates:
+            raise ValueError("Normalized replay timestamps are not monotonic and unique")
+    diffs = normalized.index.to_series().diff().dropna()
+    expected = _timeframe_timedelta(timeframe)
+    gaps = tuple(
+        {
+            "from": str(current - delta),
+            "to": str(current),
+            "observed_seconds": float(delta.total_seconds()),
+        }
+        for current, delta in diffs.items()
+        if delta > expected * 1.5
+    )
+    gap_count = int(sum(delta > expected * 1.5 for delta in diffs))
+    report = {
+        "timeframe": timeframe,
+        "bar_timestamp_convention": bar_timestamp_convention,
+        "normalized_to_start": bar_timestamp_convention == "end",
+        "row_count": len(normalized),
+        "gap_count": gap_count,
+        "gaps": gaps,
+    }
+    normalized.attrs["gap_report"] = report
+    return normalized, report
+
+
 def _resolve_device(requested: str) -> torch.device:
     device = torch.device(requested)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -339,10 +404,33 @@ def build_replay(
         raise ValueError("--spread-bps cannot be negative")
     if args.commission_per_unit < 0:
         raise ValueError("--commission-per-unit cannot be negative")
+    if args.risk_window < 250:
+        raise ValueError("--risk-window must be at least 250")
 
     if args.regenerate or not args.data.is_file():
         generate_synthetic_csv(args.data, rows=args.bars)
     frame = load_market_data(args.data)
+    frame, gap_report = normalize_replay_timestamps(
+        frame,
+        timeframe=args.timeframe,
+        bar_timestamp_convention=args.bar_timestamp_convention,
+    )
+    profile_path = getattr(args, "profile", PROJECT_ROOT / "config" / "profiles" / "xauusd_1d_v1.yaml")
+    profile = StrategyProfile.load(profile_path)
+    overrides = tuple(getattr(args, "override", ()) or ())
+    frame.attrs["strategy_profile"] = {
+        "name": profile.name,
+        "sha256": profile.sha256,
+        "symbol": profile.symbol,
+        "timeframe": profile.timeframe,
+        "lookback": profile.lookback,
+        "pred_len": profile.pred_len,
+        "risk_window": profile.risk_window,
+        "n_paths": profile.n_paths,
+        "spread_bps": profile.spread_bps,
+        "overrides": list(overrides),
+        "events": "enabled" if getattr(args, "events", False) else "disabled",
+    }
     if args.max_bars is not None:
         frame = frame.iloc[: args.max_bars]
     required_rows = args.lookback + args.pred_len
@@ -392,11 +480,11 @@ def build_replay(
         risk_limits = RiskLimits(
             min_risk_pct=0.0025,
             max_risk_pct=0.02,
-            daily_loss_limit_pct=0.05,
-            max_drawdown_pct=0.15,
+            daily_loss_limit_pct=0.015,
+            max_drawdown_pct=0.04,
             max_var_pct_equity=0.03,
             max_es_pct_equity=0.05,
-            drawdown_tiers=((0.05, 0.75), (0.10, 0.50)),
+            drawdown_tiers=((0.01, 0.75), (0.02, 0.50), (0.03, 0.25)),
         )
     if not isinstance(risk_limits, RiskLimits):
         raise TypeError("risk_limits must be a RiskLimits instance")
@@ -425,6 +513,9 @@ def build_replay(
     config = ReplayConfig(
         lookback=args.lookback,
         pred_len=args.pred_len,
+        risk_window=args.risk_window,
+        timeframe=args.timeframe,
+        bar_timestamp_convention=args.bar_timestamp_convention,
         initial_equity=INITIAL_EQUITY,
         risk_pct=0.005,
         contract_value=1.0,

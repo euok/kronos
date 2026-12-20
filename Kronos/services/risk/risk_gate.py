@@ -68,6 +68,9 @@ class RiskContext:
     max_data_age_seconds: float = 300.0
     reconciliation_halted: bool = False
     open_position_risk: float = 0.0
+    mtm_equity: float | None = None
+    open_risk_to_stop: float = 0.0
+    fx_day: str | None = None
 
 
 class RiskMode(str, Enum):
@@ -75,15 +78,15 @@ class RiskMode(str, Enum):
     REDUCE_ONLY = "REDUCE_ONLY"
 
 
-MIN_PORTFOLIO_RETURN_SAMPLES = 2
+MIN_PORTFOLIO_RETURN_SAMPLES = 250
 
 
 @dataclass(frozen=True)
 class RiskLimits:
     min_risk_pct: float = 0.0025
     max_risk_pct: float = 0.005
-    daily_loss_limit_pct: float = 0.02
-    max_drawdown_pct: float = 0.20
+    daily_loss_limit_pct: float = 0.015
+    max_drawdown_pct: float = 0.04
     max_open_positions: int = 5
     max_orders_per_minute: int = 10
     price_collar_pct: float = 0.02
@@ -91,9 +94,9 @@ class RiskLimits:
     max_es_pct_equity: float = 0.05
     var_confidence: float = 0.95
     drawdown_tiers: tuple[tuple[float, float], ...] = (
-        (0.05, 0.75),
-        (0.10, 0.50),
-        (0.15, 0.25),
+        (0.01, 0.75),
+        (0.02, 0.50),
+        (0.03, 0.25),
     )
 
     def __post_init__(self) -> None:
@@ -214,11 +217,14 @@ class RiskGate:
         limits: RiskLimits | None = None,
         instrument_specs: Mapping[str, InstrumentSpec] | None = None,
         approval_ttl: timedelta = timedelta(seconds=30),
+        minimum_history: int = MIN_PORTFOLIO_RETURN_SAMPLES,
     ) -> None:
         if not isinstance(secret_key, bytes) or len(secret_key) < 32:
             raise ValueError("secret_key must contain at least 32 bytes")
         if approval_ttl <= timedelta(0):
             raise ValueError("approval_ttl must be positive")
+        if isinstance(minimum_history, bool) or not isinstance(minimum_history, int) or minimum_history < 1:
+            raise ValueError("minimum_history must be a positive integer")
         if limits is not None and not isinstance(limits, RiskLimits):
             raise TypeError("limits must be a RiskLimits instance")
         active_specs = DEFAULT_INSTRUMENTS if instrument_specs is None else instrument_specs
@@ -235,6 +241,7 @@ class RiskGate:
         self._limits = limits if limits is not None else RiskLimits()
         self._instrument_specs = MappingProxyType(dict(active_specs))
         self.approval_ttl = approval_ttl
+        self.minimum_history = minimum_history
         self._limits_digest = self._compute_limits_digest()
 
     @property
@@ -367,7 +374,9 @@ class RiskGate:
         if stop_distance <= 0:
             raise ValueError("Proposal stop must have a positive distance from entry")
 
-        current_drawdown = max(0.0, (context.peak_equity - context.equity) / context.peak_equity)
+        mtm_equity = context.mtm_equity if context.mtm_equity is not None else context.equity
+        mtm_equity = max(1e-12, mtm_equity)
+        current_drawdown = max(0.0, (context.peak_equity - mtm_equity) / context.peak_equity)
         multiplier = 1.0
         for threshold, tier_multiplier in self.limits.drawdown_tiers:
             if current_drawdown >= threshold:
@@ -404,10 +413,22 @@ class RiskGate:
         if notional > instrument_spec.max_notional_usd:
             return self._rejection("max_notional_usd_exceeded")
         proposed_loss = units * stop_distance * effective_contract_value
+        if len(context.portfolio_returns) < self.minimum_history:
+            return RiskDecision(
+                approved=False,
+                approval=None,
+                rejection_reasons=("insufficient_history",),
+                units=0.0,
+                risk_amount=0.0,
+                portfolio_var=None,
+                portfolio_es=None,
+                mode=RiskMode.REDUCE_ONLY,
+            )
         portfolio_var, portfolio_es = self._portfolio_var_es(context, proposed_loss)
 
         reasons = []
-        if context.daily_pnl <= -context.equity * self.limits.daily_loss_limit_pct:
+        mtm_daily_pnl = context.daily_pnl + (mtm_equity - context.equity)
+        if mtm_daily_pnl <= -context.equity * self.limits.daily_loss_limit_pct:
             reasons.append("daily_loss_limit_exceeded")
         if current_drawdown >= self.limits.max_drawdown_pct:
             reasons.append("maximum_drawdown_exceeded")
@@ -524,10 +545,10 @@ class RiskGate:
         returns = np.asarray(context.portfolio_returns, dtype=float)
         if returns.ndim != 1:
             raise ValueError("portfolio_returns must be a one-dimensional sequence")
-        if returns.size < MIN_PORTFOLIO_RETURN_SAMPLES:
+        if returns.size < self.minimum_history:
             raise ValueError(
                 "portfolio_returns must contain at least "
-                f"{MIN_PORTFOLIO_RETURN_SAMPLES} observations"
+                f"{self.minimum_history} observations"
             )
         if not np.isfinite(returns).all():
             raise ValueError("portfolio_returns must contain only finite values")
@@ -537,7 +558,11 @@ class RiskGate:
         var = float(np.quantile(losses, self.limits.var_confidence, method="higher"))
         tail_losses = losses[losses >= var]
         es = float(np.mean(tail_losses))
-        cumulative_risk = context.open_position_risk + proposed_loss
+        cumulative_risk = (
+            context.open_position_risk
+            + context.open_risk_to_stop
+            + proposed_loss
+        )
         return (
             max(0.0, var) + cumulative_risk,
             max(0.0, es) + cumulative_risk,

@@ -120,7 +120,7 @@ def test_replay_registry_and_risk_gate_reject_t_plus_one():
     with pytest.raises(ValueError, match="T\\+0"):
         register_replay_instrument(t_plus_one)
 
-    risk_gate = RiskGate(SECRET, instrument_specs={"NEXT-DAY": t_plus_one})
+    risk_gate = RiskGate(SECRET, instrument_specs={"NEXT-DAY": t_plus_one}, minimum_history=2)
     result = evaluate(risk_gate, proposal(), symbol="NEXT-DAY")
 
     assert not result.approved
@@ -128,7 +128,7 @@ def test_replay_registry_and_risk_gate_reject_t_plus_one():
 
 
 def test_risk_limits_and_active_instrument_registry_are_immutable():
-    mutable_tiers = [[0.05, 0.75], [0.10, 0.50], [0.15, 0.25]]
+    mutable_tiers = [[0.01, 0.75], [0.02, 0.50], [0.03, 0.25]]
     limits = RiskLimits(drawdown_tiers=mutable_tiers)
     mutable_tiers[0][1] = 0.01
     risk_gate = RiskGate(SECRET, limits=limits)
@@ -170,7 +170,7 @@ def test_risk_gate_rejects_notional_and_minimum_lot_violations(
     reason,
 ):
     registry = register_replay_instrument(instrument)
-    risk_gate = RiskGate(SECRET, instrument_specs=registry)
+    risk_gate = RiskGate(SECRET, instrument_specs=registry, minimum_history=2)
     result = evaluate(risk_gate, trade, symbol=instrument.symbol)
 
     assert not result.approved
@@ -183,6 +183,7 @@ def test_risk_gate_rejects_prices_that_do_not_conform_to_tick():
     risk_gate = RiskGate(
         SECRET,
         instrument_specs=register_replay_instrument(custom),
+        minimum_history=2,
     )
     result = evaluate(
         risk_gate,
@@ -199,7 +200,7 @@ def test_replay_startup_audit_records_limits_digest(tmp_path):
         def forecast(self, **kwargs):
             return {"status": "test"}
 
-    risk_gate = RiskGate(SECRET)
+    risk_gate = RiskGate(SECRET, minimum_history=2)
     oms = OrderManagementSystem(
         risk_gate,
         MockBroker(),
@@ -267,6 +268,7 @@ def test_replay_quantizes_trigger_prices_before_risk_and_oms(tmp_path):
     risk_gate = RiskGate(
         SECRET,
         instrument_specs=register_replay_instrument(custom),
+        minimum_history=2,
     )
     broker = MockBroker()
     oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)

@@ -657,8 +657,8 @@ def build_supervisor(args: argparse.Namespace) -> PaperSoakSupervisor:
         limits=RiskLimits(
             min_risk_pct=0.0025,
             max_risk_pct=0.005,
-            daily_loss_limit_pct=0.02,
-            max_drawdown_pct=0.20,
+            daily_loss_limit_pct=0.015,
+            max_drawdown_pct=0.04,
         ),
     )
     if args.broker == "mock":

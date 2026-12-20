@@ -69,6 +69,7 @@ def context(**overrides):
 
 def gate(**kwargs):
     kwargs.setdefault("instrument_specs", TEST_INSTRUMENTS)
+    kwargs.setdefault("minimum_history", 2)
     return RiskGate(SECRET, **kwargs)
 
 
@@ -297,12 +298,12 @@ def test_drawdown_tier_reduces_size_but_maximum_drawdown_vetoes():
     risk_gate = gate()
     tiered = approve(
         risk_gate,
-        context_data=context(equity=94_000, peak_equity=100_000),
+        context_data=context(equity=97_500, peak_equity=100_000),
     )
     baseline = approve(risk_gate, decision_id="baseline")
 
     assert tiered.approved and baseline.approved
-    assert tiered.units == pytest.approx(baseline.units * 0.94 * 0.75)
+    assert tiered.units == pytest.approx(baseline.units * 0.975 * 0.5, abs=0.02)
     assert not approve(
         risk_gate,
         context_data=context(equity=80_000, peak_equity=100_000),

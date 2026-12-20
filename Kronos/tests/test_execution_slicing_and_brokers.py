@@ -46,7 +46,7 @@ def make_approval(
     decision_id="sandbox-order",
 ):
     now = datetime.now(timezone.utc)
-    risk_gate = RiskGate(SECRET)
+    risk_gate = RiskGate(SECRET, minimum_history=2)
     result = risk_gate.evaluate(
         TradeProposal(
             side="long",

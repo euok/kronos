@@ -50,7 +50,7 @@ def _market_data(rows: int = 32) -> pd.DataFrame:
 
 
 def test_replay_artifacts_serialize_approved_risk_execution_and_exit(tmp_path):
-    risk_gate = RiskGate(b"test-risk-secret-that-is-at-least-32-bytes")
+    risk_gate = RiskGate(b"test-risk-secret-that-is-at-least-32-bytes", minimum_history=2)
     broker = MockBroker(initial_equity=10_000, auto_fill=True)
     oms = OrderManagementSystem(risk_gate, broker, auto_reconcile=False)
     macro = MacroAgent(

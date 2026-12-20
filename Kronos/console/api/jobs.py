@@ -10,10 +10,12 @@ import json
 import logging
 import threading
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
 from .models import JobEvent, ReplayJobRequest, ReplayJobResponse
 from .storage import RunStore
+from services.strategy_profile import StrategyProfile
 
 
 ReplayExecutor = Callable[
@@ -54,6 +56,13 @@ def build_run_metadata(request: ReplayJobRequest) -> dict[str, Any]:
     else:
         model_revision = request.model
         tokenizer_revision = request.tokenizer
+    profile_sha = None
+    try:
+        project_root = Path(__file__).resolve().parents[2]
+        profile = StrategyProfile.load(project_root / request.profile)
+        profile_sha = profile.sha256
+    except (OSError, KeyError, ValueError, AttributeError):
+        profile_sha = "not_found"
     return {
         "config": config,
         "config_digest": config_digest,
@@ -61,6 +70,8 @@ def build_run_metadata(request: ReplayJobRequest) -> dict[str, Any]:
         "tokenizer_revision": tokenizer_revision,
         "code_git_commit": _code_git_commit(),
         "seed": request.seed,
+        "strategy_profile_sha256": profile_sha,
+        "explicit_overrides": list(request.overrides),
     }
 
 

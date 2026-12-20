@@ -36,8 +36,10 @@ from services.execution.exit_supervisor import (
     ExitSupervisor,
     ManagedPosition,
 )
+from services.execution.fill_model import FillModel
 from services.forecaster_service import seed_generators
 from services.instruments import price_is_tick_aligned, quantize_price
+from services.gates.session_calendar import fx_day
 from services.risk.risk_gate import EventBlackout, RiskContext, RiskGate
 from services.tca import TCATracker, TradeTCARecord
 
@@ -1022,6 +1024,7 @@ class LiveCycleProvider:
             max_data_age_seconds=self.max_staleness_seconds
             + self.interval.total_seconds(),
             reconciliation_halted=self.oms.reconciliation_halted,
+            fx_day=fx_day(now),
             open_position_risk=open_risk,
         )
 
@@ -1143,6 +1146,9 @@ def get_live_cycle_provider(
 class ReplayConfig:
     lookback: int = 400
     pred_len: int = 120
+    risk_window: int = 250
+    timeframe: str = "1d"
+    bar_timestamp_convention: str = "start"
     initial_equity: float = 100_000.0
     risk_pct: float = 0.0025
     contract_value: float = 1.0
@@ -1155,14 +1161,20 @@ class ReplayConfig:
     minimum_risk_reward: float = 1.5
     commission_per_unit: float = 0.0
     exit_slippage_per_unit: float = 0.0
+    spread_multiplier: float = 1.0
+    stop_tick_stress: int = 0
     periods_per_year: int = 252
     max_data_age_seconds: float = 86_400.0
     max_hold_bars: int | None = None
     structure_options: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.lookback < 1 or self.pred_len < 1:
-            raise ValueError("lookback and pred_len must be positive")
+        if self.lookback < 1 or self.pred_len < 1 or self.risk_window < 1:
+            raise ValueError("lookback, pred_len, and risk_window must be positive")
+        if self.timeframe.strip().lower() not in {"1m", "5m", "15m", "30m", "1h", "4h", "1d"}:
+            raise ValueError("Unsupported replay timeframe")
+        if self.bar_timestamp_convention not in {"start", "end"}:
+            raise ValueError("bar_timestamp_convention must be 'start' or 'end'")
         for name in (
             "initial_equity",
             "risk_pct",
@@ -1199,6 +1211,10 @@ class ReplayConfig:
             raise ValueError("Costs and slippage limits cannot be negative")
         if self.minimum_risk_reward <= 0 or self.periods_per_year < 1:
             raise ValueError("minimum_risk_reward and periods_per_year must be positive")
+        if not math.isfinite(self.spread_multiplier) or self.spread_multiplier < 1.0:
+            raise ValueError("spread_multiplier must be finite and at least 1.0")
+        if isinstance(self.stop_tick_stress, bool) or self.stop_tick_stress not in {0, 1, 2}:
+            raise ValueError("stop_tick_stress must be 0, 1, or 2")
         if self.max_data_age_seconds <= 0:
             raise ValueError("max_data_age_seconds must be positive")
         if self.max_hold_bars is None:
@@ -1829,6 +1845,11 @@ class ReplayRunner:
             ),
             max_slippage=self.config.exit_slippage_per_unit,
         )
+        fill_model = FillModel(
+            spread_multiplier=self.config.spread_multiplier,
+            stop_tick_stress=self.config.stop_tick_stress,
+            slippage_ticks=0.0,
+        )
         self.oms.reconcile_once()
 
         final_cursor = len(frame) - self.config.pred_len + 1
@@ -1882,11 +1903,17 @@ class ReplayRunner:
             )
             contract_multiplier = float(instrument_spec.contract_multiplier)
             for action in actions:
-                realized_exit_price = (
-                    action.collar_low
-                    if action.side == "sell"
-                    else action.collar_high
+                realized_exit_price = fill_model.exit_price(
+                    action.limit_price,
+                    action.side,
+                    bar=bar,
+                    tick_size=float(instrument_spec.tick_size),
+                    reason=action.reason,
+                    spread=self.config.spread,
+                    slippage=self.config.exit_slippage_per_unit,
                 )
+                if realized_exit_price is None:
+                    continue
                 self.oms.apply_replay_exit_fill(
                     symbol=symbol,
                     side=active.managed.side,
@@ -2048,14 +2075,14 @@ class ReplayRunner:
                 last_processed_bar = bar_index
 
         for completed, cursor in enumerate(cursors, start=1):
-            advance_positions_through(cursor)
+            advance_positions_through(cursor - 1)
             if self.stop_requested is not None and self.stop_requested():
                 for active in list(active_positions):
                     action = exit_supervisor.force_close(
                         active.managed,
-                        float(frame["close"].iloc[cursor]),
+                        float(frame["close"].iloc[cursor - 1]),
                     )
-                    record_exit_actions(active, cursor, (action,))
+                    record_exit_actions(active, cursor - 1, (action,))
                 self.oms.global_kill_switch(reason="operator_kill_switch")
                 halted_by_kill_switch = True
                 self.audit.record(
@@ -2298,13 +2325,33 @@ class ReplayRunner:
             while order_times and (now - order_times[0]).total_seconds() >= 60:
                 order_times.popleft()
             historical_returns = close_returns[
-                cursor - self.config.lookback + 1 : cursor
+                cursor - self.config.risk_window + 1 : cursor
             ]
-            if historical_returns.size == 0:
-                historical_returns = np.asarray([0.0])
+            historical_returns = historical_returns[
+                np.isfinite(historical_returns)
+            ]
             event_blackouts = (
                 (EventBlackout(now, now),) if macro.blackout_active else ()
             )
+            mtm_equity = equity
+            open_risk_to_stop = 0.0
+            current_mark = float(frame["close"].iloc[cursor])
+            for active in active_positions:
+                side_multiplier = 1.0 if active.managed.side == "long" else -1.0
+                unrealized = (
+                    (current_mark - active.fill_price)
+                    * side_multiplier
+                    * active.managed.remaining_units
+                    * self.config.contract_value
+                    * float(instrument_spec.contract_multiplier)
+                )
+                mtm_equity += unrealized
+                open_risk_to_stop += (
+                    active.managed.remaining_units
+                    * active.managed.risk_unit
+                    * self.config.contract_value
+                    * float(instrument_spec.contract_multiplier)
+                )
             risk_context = RiskContext(
                 equity=equity,
                 daily_pnl=daily_pnl_by_date.get(now.date(), 0.0),
@@ -2326,6 +2373,9 @@ class ReplayRunner:
                     * float(instrument_spec.contract_multiplier)
                     for active in active_positions
                 ),
+                mtm_equity=mtm_equity,
+                open_risk_to_stop=open_risk_to_stop,
+                fx_day=fx_day(now),
             )
             risk_decision, latency = self._timed(
                 lambda: self.risk_gate.evaluate(
@@ -2405,6 +2455,25 @@ class ReplayRunner:
                 "target": risk_decision.approval.target,
                 "expires_at": risk_decision.approval.expires_at.isoformat(),
             }
+            entry_fill = fill_model.entry_fill(
+                risk_decision.approval,
+                frame.iloc[cursor],
+                float(instrument_spec.tick_size),
+            )
+            if entry_fill is None:
+                decision_trace["outcome"] = "unfilled"
+                decision_trace["rejection_stage"] = "fill_model"
+                decision_trace["rejection_reasons"] = ["entry_gap_out"]
+                decision_artifacts.append(decision_trace)
+                self.audit.record(
+                    "A5",
+                    "order_not_submitted",
+                    {"reason": "entry_gap_out", "fill_model": "gap_out"},
+                    run_id=run_id,
+                    decision_id=decision_id,
+                    timestamp=now,
+                )
+                continue
             order_times.append(now)
             try:
                 order, latency = self._timed(
@@ -2534,6 +2603,7 @@ class ReplayRunner:
                     decision_trace=decision_trace,
                 )
             )
+            advance_positions_through(cursor)
             decision_trace["outcome"] = "executed"
             decision_trace["execution"]["fill"]["expected_price"] = (
                 risk_decision.approval.entry_price
@@ -2580,6 +2650,15 @@ class ReplayRunner:
             },
         )
         report["halted_by_kill_switch"] = halted_by_kill_switch
+        report["gap_report"] = frame.attrs.get("gap_report", {
+            "timeframe": self.config.timeframe,
+            "bar_timestamp_convention": self.config.bar_timestamp_convention,
+            "normalized_to_start": False,
+            "row_count": len(frame),
+            "gap_count": 0,
+            "gaps": [],
+        })
+        report["strategy_profile"] = frame.attrs.get("strategy_profile")
         self.audit.record(
             "A6",
             "replay_completed",

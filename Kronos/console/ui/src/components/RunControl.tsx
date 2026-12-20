@@ -11,7 +11,7 @@ const initialForm: ReplayJobRequest = {
   symbol: 'XAU/USD',
   bars: 1000,
   step: 5,
-  lookback: 64,
+  lookback: 400,
   pred_len: 12,
   n_paths: 30,
   device: 'cpu',
@@ -33,18 +33,22 @@ function readPresets(): Preset[] {
   }
 }
 
-function NumberField({ label, name, value, min, max, onChange }: {
+function NumberField({ label, name, value, min, max, onChange, step = 'any' }: {
   label: string
   name: keyof ReplayJobRequest
   value: number
   min: number
   max: number
   onChange: (name: keyof ReplayJobRequest, value: number) => void
+  step?: number | 'any'
 }) {
   return (
     <label className="field">
       <span>{label}</span>
-      <input type="number" name={name} value={value} min={min} max={max} required onChange={(event) => onChange(name, Number(event.target.value))} />
+      <input type="number" name={name} value={value} min={min} max={max} step={step} required onChange={(event) => {
+        const parsed = Number(event.target.value)
+        if (Number.isFinite(parsed)) onChange(name, parsed)
+      }} />
     </label>
   )
 }

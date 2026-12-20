@@ -18,7 +18,7 @@ CONSOLE_TOKEN = "console-test-token-that-is-at-least-thirty-two-bytes"
 RISK_SECRET = "test-risk-hmac-key-with-at-least-thirty-two-bytes"
 
 
-def _write_synthetic_data(path: Path, rows: int = 48) -> None:
+def _write_synthetic_data(path: Path, rows: int = 403) -> None:
     timestamps = pd.date_range(
         "2024-01-01",
         periods=rows,
@@ -72,9 +72,10 @@ def _valid_replay_request() -> dict[str, object]:
     return {
         "data_file": "synthetic.csv",
         "symbol": "XAU/USD",
-        "bars": 48,
+        "bars": 403,
         "step": 2,
-        "lookback": 8,
+        "lookback": 400,
+        "risk_window": 250,
         "pred_len": 3,
         "n_paths": 4,
         "device": "cpu",
@@ -235,7 +236,7 @@ def test_replay_jobs_run_in_background_and_persist_reproducible_results(
     assert bars_response.status_code == 200
     bars_payload = bars_response.json()
     assert bars_payload["available"] is True
-    assert bars_payload["total"] == 48
+    assert bars_payload["total"] == 403
     assert len(bars_payload["bars"]) == 3
     assert bars_payload["bars"][0]["timestamp"]
     assert {"open", "high", "low", "close", "volume"} <= set(
@@ -251,7 +252,7 @@ def test_replay_jobs_run_in_background_and_persist_reproducible_results(
     decisions_payload = decisions_response.json()
     assert decisions_payload["available"] is True
     assert decisions_payload["total"] > 0
-    assert len(decisions_payload["decisions"]) == 2
+    assert len(decisions_payload["decisions"]) == 1
     decision = decisions_payload["decisions"][0]
     assert decision["forecaster"]["bands"]
     assert decision["macro"]["regime_label"] in {

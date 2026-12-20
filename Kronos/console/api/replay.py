@@ -226,6 +226,9 @@ def _build_kronos_runner(
         debug=False,
         device=request.device,
         lookback=request.lookback,
+        risk_window=request.risk_window,
+        timeframe=request.timeframe,
+        bar_timestamp_convention=request.bar_timestamp_convention,
         max_bars=None,
         max_data_age_seconds=86_400.0,
         model=request.model,
@@ -240,6 +243,10 @@ def _build_kronos_runner(
         tokenizer=request.tokenizer,
         audit=audit_path,
         risk_limits=risk_limits or _replay_risk_limits(),
+        profile=Path(request.profile),
+        override=list(request.overrides),
+        events=False,
+        no_events=True,
     )
     runner, oms, _, _ = build_replay(args)
     return runner, oms
@@ -249,6 +256,9 @@ def _replay_config(request: ReplayJobRequest, spread: float) -> ReplayConfig:
     return ReplayConfig(
         lookback=request.lookback,
         pred_len=request.pred_len,
+        risk_window=request.risk_window,
+        timeframe=request.timeframe,
+        bar_timestamp_convention=request.bar_timestamp_convention,
         initial_equity=INITIAL_EQUITY,
         risk_pct=0.005,
         contract_value=1.0,
@@ -269,11 +279,11 @@ def _replay_risk_limits() -> RiskLimits:
     return RiskLimits(
         min_risk_pct=0.0025,
         max_risk_pct=0.02,
-        daily_loss_limit_pct=0.05,
-        max_drawdown_pct=0.15,
+        daily_loss_limit_pct=0.015,
+        max_drawdown_pct=0.04,
         max_var_pct_equity=0.03,
         max_es_pct_equity=0.05,
-        drawdown_tiers=((0.05, 0.75), (0.10, 0.50)),
+        drawdown_tiers=((0.01, 0.75), (0.02, 0.50), (0.03, 0.25)),
     )
 
 

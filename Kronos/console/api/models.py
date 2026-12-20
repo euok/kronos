@@ -50,7 +50,12 @@ class ReplayJobRequest(APIModel):
     bars: int | None = Field(default=None, ge=2, le=2_000_000)
     step: int = Field(default=5, ge=1, le=100_000)
     lookback: int = Field(default=400, ge=1, le=100_000)
+    risk_window: int = Field(default=250, ge=250, le=100_000)
     pred_len: int = Field(default=120, ge=1, le=10_000)
+    timeframe: Literal["1m","5m","15m","30m","1h","4h","1d"] = "1d"
+    bar_timestamp_convention: Literal["start","end"] = "start"
+    profile: str = Field(default="config/profiles/xauusd_1d_v1.yaml", max_length=240)
+    overrides: list[str] = Field(default_factory=list, max_length=50)
     n_paths: int = Field(default=30, ge=1, le=10_000)
     device: str = Field(default="cpu", min_length=1, max_length=64)
     seed: int = Field(default=42, ge=0, le=2**32 - 1)
@@ -67,6 +72,8 @@ class ReplayJobRequest(APIModel):
 
     @model_validator(mode="after")
     def validate_replay_window(self) -> "ReplayJobRequest":
+        if self.lookback < self.risk_window:
+            raise ValueError("lookback must be at least risk_window")
         if self.bars is not None and self.bars < self.lookback + self.pred_len:
             raise ValueError("bars must be at least lookback + pred_len")
         if not self.data_file.strip():
@@ -115,6 +122,8 @@ class RunRecord(RunSummary):
     result: dict[str, Any] | None = None
     result_file: str | None = None
     error_code: str | None = None
+    strategy_profile_sha256: str | None = None
+    explicit_overrides: list[str] = Field(default_factory=list)
 
 
 class ForecastBand(APIModel):
