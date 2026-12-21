@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from math import ceil
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
@@ -17,6 +18,7 @@ from .macro_agent import (
     calculate_regime_permission_multiplier,
 )
 from services.instruments import InstrumentSpec, quantize_price
+from services.forecaster_service import path_trade_metrics
 
 
 Side = Literal["long", "short"]
@@ -98,6 +100,16 @@ class TriggerDecision:
     permutation_entropy: float = 0.0
     regime_label: str = "ELEVATED"
     risk_unit: float = 0.0
+    p_T: float | None = None
+    p_S: float | None = None
+    p_H: float | None = None
+    ev_net_fraction: float | None = None
+    se_mc: float | None = None
+    p_T_wilson_lower_95: float | None = None
+    ev_unit: str = "fraction_of_entry_price"
+    volatility_multiplier: float = 1.0
+    calibration_state: str = "GREEN"
+    calibration_multiplier: float = 1.0
 
 
 def quantize_trade_proposal(
@@ -570,6 +582,13 @@ def evaluate_trade_setup(
     market_impact: float | None = None,
     instrument_spec: InstrumentSpec | None = None,
     pred_len: int = 1,
+    volatility_target: float = 0.01,
+    volatility_min_multiplier: float = 0.5,
+    volatility_max_multiplier: float = 1.25,
+    taker_fee_bps: float = 0.0,
+    maker_fee_bps: float = 0.0,
+    funding_drag_bps_per_8h: float = 0.0,
+    timeframe: str = "1d",
 ) -> TriggerDecision:
     """Apply regime, net-edge, structure, macro, and spread gates."""
     impact = 0.0 if market_impact is None else market_impact
@@ -600,6 +619,45 @@ def evaluate_trade_setup(
         raise TypeError("macro must be a MacroAssessment")
     if isinstance(pred_len, bool) or not isinstance(pred_len, int) or pred_len < 1:
         raise ValueError("pred_len must be a positive integer")
+    timeframe_hours = {
+        "1m": 1 / 60,
+        "5m": 5 / 60,
+        "15m": 15 / 60,
+        "30m": 30 / 60,
+        "1h": 1.0,
+        "4h": 4.0,
+        "1d": 24.0,
+    }.get(timeframe)
+    if timeframe_hours is None:
+        raise ValueError("timeframe must be a supported replay timeframe")
+    if not math.isfinite(volatility_target) or volatility_target <= 0:
+        raise ValueError("volatility_target must be finite and positive")
+    for fee_name, fee_value in (
+        ("taker_fee_bps", taker_fee_bps),
+        ("maker_fee_bps", maker_fee_bps),
+        ("funding_drag_bps_per_8h", funding_drag_bps_per_8h),
+    ):
+        if not math.isfinite(fee_value) or fee_value < 0:
+            raise ValueError(f"{fee_name} must be finite and non-negative")
+    if (
+        not math.isfinite(volatility_min_multiplier)
+        or not math.isfinite(volatility_max_multiplier)
+        or not 0 < volatility_min_multiplier <= volatility_max_multiplier
+    ):
+        raise ValueError("volatility multiplier bounds must be finite and ordered")
+    forecast_health = forecast.get("health", {})
+    calibration_state = (
+        str(forecast_health.get("state", "GREEN"))
+        if isinstance(forecast_health, dict)
+        else "GREEN"
+    )
+    if calibration_state not in {"GREEN", "AMBER", "RED"}:
+        raise ValueError("forecast health state must be GREEN, AMBER, or RED")
+    calibration_multiplier = {
+        "GREEN": 1.0,
+        "AMBER": 0.5,
+        "RED": 0.0,
+    }[calibration_state]
 
     side, edge, entry = _forecast_edge(forecast)
     try:
@@ -629,6 +687,52 @@ def evaluate_trade_setup(
         **(structure_options or {}),
     )
     close_prices = _validated_bars(bars)["close"].to_numpy(dtype=float)
+    log_returns = np.diff(np.log(close_prices))
+    realized_volatility = (
+        float(np.std(log_returns, ddof=1)) if log_returns.size > 1 else 0.0
+    )
+    volatility_multiplier = (
+        float(np.clip(
+            volatility_target / realized_volatility,
+            volatility_min_multiplier,
+            volatility_max_multiplier,
+        ))
+        if realized_volatility > 0
+        else 1.0
+    )
+    path_metrics: dict[str, Any] | None = None
+    if (
+        side is not None
+        and setup is not None
+        and setup.side == side
+        and forecast.get("paths")
+    ):
+        horizon_hours = timeframe_hours * pred_len
+        funding_settlements = ceil(horizon_hours / 8)
+        futures_fee_cost = (
+            entry * (taker_fee_bps + maker_fee_bps) / 10_000
+        )
+        funding_cost = (
+            entry
+            * funding_drag_bps_per_8h
+            / 10_000
+            * funding_settlements
+        )
+        path_metrics = path_trade_metrics(
+            forecast["paths"],
+            entry_price=sum(setup.entry_zone) / 2,
+            side=side,
+            stop_price=setup.invalidation_level,
+            target_price=setup.target_level,
+            round_trip_cost=(
+                spread
+                + slippage
+                + impact
+                + 2 * commission
+                + futures_fee_cost
+                + funding_cost
+            ),
+        )
     permutation_entropy = (
         macro.permutation_entropy
         if macro.permutation_entropy is not None
@@ -655,7 +759,16 @@ def evaluate_trade_setup(
         raise ValueError("regime_label must be CALM, ELEVATED, or STRESSED")
     net_alpha = edge * regime_multiplier
     estimated_slippage = slippage + impact
-    round_trip_fees = 2 * commission
+    horizon_hours = timeframe_hours * pred_len
+    funding_settlements = ceil(horizon_hours / 8)
+    futures_fee_cost = entry * (taker_fee_bps + maker_fee_bps) / 10_000
+    funding_cost = (
+        entry
+        * funding_drag_bps_per_8h
+        / 10_000
+        * funding_settlements
+    )
+    round_trip_fees = 2 * commission + futures_fee_cost + funding_cost
     round_trip_cost = spread + estimated_slippage + round_trip_fees
     edge_threshold = (
         spread
@@ -672,8 +785,12 @@ def evaluate_trade_setup(
         reasons.append("low_market_efficiency")
     if net_alpha <= edge_threshold:
         reasons.append("net_edge_below_cost_hurdle")
+    if calibration_state == "RED":
+        reasons.append("forecaster_health_red")
     if setup is None or setup.side != side:
         reasons.append("no_valid_same_direction_market_structure_setup")
+    if path_metrics is not None and float(path_metrics["ev_net_fraction"]) <= 0:
+        reasons.append("path_expected_value_not_positive")
     if macro.blackout_active:
         reasons.append("macro_blackout_active")
     if not market_spread_normal or spread > max_spread:
@@ -694,6 +811,19 @@ def evaluate_trade_setup(
             net_edge_threshold=edge_threshold,
             permutation_entropy=permutation_entropy,
             regime_label=regime_label,
+            p_T=(float(path_metrics["p_T"]) if path_metrics else None),
+            p_S=(float(path_metrics["p_S"]) if path_metrics else None),
+            p_H=(float(path_metrics["p_H"]) if path_metrics else None),
+            ev_net_fraction=(
+                float(path_metrics["ev_net_fraction"]) if path_metrics else None
+            ),
+            se_mc=float(path_metrics["SE_mc"]) if path_metrics else None,
+            p_T_wilson_lower_95=(
+                float(path_metrics["p_T_wilson_lower_95"]) if path_metrics else None
+            ),
+            volatility_multiplier=volatility_multiplier,
+            calibration_state=calibration_state,
+            calibration_multiplier=calibration_multiplier,
         )
 
     entry_zone = setup.entry_zone
@@ -738,6 +868,9 @@ def evaluate_trade_setup(
             net_edge_threshold=edge_threshold,
             permutation_entropy=permutation_entropy,
             regime_label=regime_label,
+            volatility_multiplier=volatility_multiplier,
+            calibration_state=calibration_state,
+            calibration_multiplier=calibration_multiplier,
         )
     if reward / risk < minimum_risk_reward:
         return TriggerDecision(
@@ -755,6 +888,9 @@ def evaluate_trade_setup(
             net_edge_threshold=edge_threshold,
             permutation_entropy=permutation_entropy,
             regime_label=regime_label,
+            volatility_multiplier=volatility_multiplier,
+            calibration_state=calibration_state,
+            calibration_multiplier=calibration_multiplier,
         )
 
     try:
@@ -782,6 +918,9 @@ def evaluate_trade_setup(
             net_edge_threshold=edge_threshold,
             permutation_entropy=permutation_entropy,
             regime_label=regime_label,
+            volatility_multiplier=volatility_multiplier,
+            calibration_state=calibration_state,
+            calibration_multiplier=calibration_multiplier,
         )
     proposal = TradeProposal(
         side=side,
@@ -813,6 +952,9 @@ def evaluate_trade_setup(
                 net_edge_threshold=edge_threshold,
                 permutation_entropy=permutation_entropy,
                 regime_label=regime_label,
+                volatility_multiplier=volatility_multiplier,
+                calibration_state=calibration_state,
+                calibration_multiplier=calibration_multiplier,
             )
         risk_unit = (
             sizing_entry - proposal.invalidation_level
@@ -835,6 +977,19 @@ def evaluate_trade_setup(
         permutation_entropy=permutation_entropy,
         regime_label=regime_label,
         risk_unit=risk_unit,
+        p_T=(float(path_metrics["p_T"]) if path_metrics else None),
+        p_S=(float(path_metrics["p_S"]) if path_metrics else None),
+        p_H=(float(path_metrics["p_H"]) if path_metrics else None),
+        ev_net_fraction=(
+            float(path_metrics["ev_net_fraction"]) if path_metrics else None
+        ),
+        se_mc=float(path_metrics["SE_mc"]) if path_metrics else None,
+        p_T_wilson_lower_95=(
+            float(path_metrics["p_T_wilson_lower_95"]) if path_metrics else None
+        ),
+        volatility_multiplier=volatility_multiplier,
+        calibration_state=calibration_state,
+        calibration_multiplier=calibration_multiplier,
     )
 
 

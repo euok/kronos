@@ -605,6 +605,8 @@ export interface components {
             decision_id: string;
             execution: components["schemas"]["ExecutionTrace"];
             exit: components["schemas"]["ExitTrace"];
+            /** Forecast Seed */
+            forecast_seed?: number | null;
             forecaster: components["schemas"]["ForecastArtifact"];
             macro: components["schemas"]["MacroTrace"];
             /**
@@ -680,8 +682,26 @@ export interface components {
         ForecastArtifact: {
             /** Bands */
             bands?: components["schemas"]["ForecastBand"][];
+            /** Barrier Probabilities */
+            barrier_probabilities?: {
+                [key: string]: unknown;
+            } | null;
             /** Calibration Observation Count */
             calibration_observation_count?: number | null;
+            /** Health */
+            health?: {
+                [key: string]: unknown;
+            } | null;
+            /** Monte Carlo Standard Error */
+            monte_carlo_standard_error?: number | null;
+            /** Path Trade Metrics */
+            path_trade_metrics?: {
+                [key: string]: unknown;
+            } | null;
+            /** Sampling */
+            sampling?: {
+                [key: string]: unknown;
+            } | null;
             /** Uncertainty */
             uncertainty?: {
                 [key: string]: unknown;
@@ -936,6 +956,12 @@ export interface components {
         };
         /** ReplayJobRequest */
         ReplayJobRequest: {
+            /**
+             * Bar Timestamp Convention
+             * @default start
+             * @enum {string}
+             */
+            bar_timestamp_convention: "start" | "end";
             /** Bars */
             bars?: number | null;
             /**
@@ -971,20 +997,32 @@ export interface components {
             model: string;
             /**
              * N Paths
-             * @default 30
+             * @default 100
              */
             n_paths: number;
+            /** Overrides */
+            overrides?: string[];
             /**
              * Pred Len
              * @default 120
              */
             pred_len: number;
             /**
+             * Profile
+             * @default config/profiles/xauusd_1d_v1.yaml
+             */
+            profile: string;
+            /**
              * Risk Profile
              * @default default
              * @constant
              */
             risk_profile: "default";
+            /**
+             * Risk Window
+             * @default 250
+             */
+            risk_window: number;
             /**
              * Seed
              * @default 42
@@ -1005,6 +1043,12 @@ export interface components {
              * @default XAU/USD
              */
             symbol: string;
+            /**
+             * Timeframe
+             * @default 1d
+             * @enum {string}
+             */
+            timeframe: "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
             /**
              * Tokenizer
              * @default NeoQuasar/Kronos-Tokenizer-base
@@ -1384,6 +1428,8 @@ export interface components {
             created_at: string;
             /** Error Code */
             error_code?: string | null;
+            /** Explicit Overrides */
+            explicit_overrides?: string[];
             /** Model Revision */
             model_revision: string;
             /** Result */
@@ -1401,6 +1447,8 @@ export interface components {
              * @enum {string}
              */
             status: "queued" | "running" | "completed" | "failed";
+            /** Strategy Profile Sha256 */
+            strategy_profile_sha256?: string | null;
             /** Tokenizer Revision */
             tokenizer_revision: string;
             /**
@@ -1507,8 +1555,18 @@ export interface components {
         TriggerTrace: {
             /** Approved */
             approved: boolean;
+            /** Calibration Multiplier */
+            calibration_multiplier?: number | null;
+            /** Calibration State */
+            calibration_state?: ("GREEN" | "AMBER" | "RED") | null;
+            /** Effective Sizing Multiplier */
+            effective_sizing_multiplier?: number | null;
             /** Efficiency Ratio */
             efficiency_ratio: number;
+            /** Ev Net Fraction */
+            ev_net_fraction?: number | null;
+            /** Ev Unit */
+            ev_unit?: string | null;
             /** Kronos Edge */
             kronos_edge: number;
             /** Macro Adjusted Confidence */
@@ -1519,6 +1577,14 @@ export interface components {
             net_edge_threshold: number;
             /** Normalized Entropy */
             normalized_entropy: number;
+            /** P H */
+            p_H?: number | null;
+            /** P S */
+            p_S?: number | null;
+            /** P T */
+            p_T?: number | null;
+            /** P T Wilson Lower 95 */
+            p_T_wilson_lower_95?: number | null;
             /** Permutation Entropy */
             permutation_entropy: number;
             /** Regime Label */
@@ -1527,6 +1593,8 @@ export interface components {
             rejection_reasons?: string[];
             /** Round Trip Cost */
             round_trip_cost: number;
+            /** Se Mc */
+            se_mc?: number | null;
             /** Setup */
             setup?: {
                 [key: string]: unknown;
@@ -1535,6 +1603,8 @@ export interface components {
             setup_identified: boolean;
             /** Sigma Alpha */
             sigma_alpha: number;
+            /** Volatility Multiplier */
+            volatility_multiplier?: number | null;
         };
         /** ValidationError */
         ValidationError: {

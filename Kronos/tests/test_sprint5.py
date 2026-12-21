@@ -60,6 +60,7 @@ def test_insufficient_history_is_fail_closed(count):
         target_level=102.0,
         risk_reward_ratio=2.0,
     )
+    current_time = datetime.now(timezone.utc)
     context = RiskContext(
         equity=100_000,
         daily_pnl=0,
@@ -67,10 +68,10 @@ def test_insufficient_history_is_fail_closed(count):
         open_positions=0,
         orders_last_minute=0,
         reference_price=100,
-        now=datetime.now(timezone.utc),
+        now=current_time,
         portfolio_returns=tuple([0.001] * count),
-        data_timestamp=datetime.now(timezone.utc),
-        heartbeat_timestamp=datetime.now(timezone.utc),
+        data_timestamp=current_time,
+        heartbeat_timestamp=current_time,
     )
     result = gate.evaluate(
         proposal,

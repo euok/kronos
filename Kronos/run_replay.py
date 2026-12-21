@@ -40,7 +40,6 @@ from services.strategy_profile import StrategyProfile
 
 
 INITIAL_EQUITY = 100_000.0
-SPREAD_BPS = 1.0
 DEFAULT_COMMISSION_PER_UNIT = 0.005
 SYNTHETIC_SAMPLE_ROWS = 2_000
 
@@ -77,13 +76,23 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="NeoQuasar/Kronos-Tokenizer-base",
         help="Kronos tokenizer repository or local checkpoint",
     )
-    parser.add_argument("--lookback", type=int, default=400)
-    parser.add_argument("--pred-len", type=int, default=120)
-    parser.add_argument("--risk-window", type=int, default=250)
-    parser.add_argument("--timeframe", choices=("1m","5m","15m","30m","1h","4h","1d"), default="1d")
+    parser.add_argument("--lookback", type=int, default=None)
+    parser.add_argument("--pred-len", type=int, default=None)
+    parser.add_argument("--risk-window", type=int, default=None)
+    parser.add_argument("--timeframe", choices=("1m","5m","15m","30m","1h","4h","1d"), default=None)
     parser.add_argument("--bar-timestamp-convention", choices=("start","end"), default="start")
-    parser.add_argument("--n-paths", type=int, default=30)
-    parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "config" / "profiles" / "xauusd_1d_v1.yaml")
+    parser.add_argument("--n-paths", type=int, default=None)
+    parser.add_argument(
+        "--model-sha256",
+        default=None,
+        help="Required SHA-256 pin for the loaded model state_dict",
+    )
+    parser.add_argument(
+        "--tokenizer-sha256",
+        default=None,
+        help="Required SHA-256 pin for the loaded tokenizer state_dict",
+    )
+    parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "config" / "profiles" / "xauusdt_1d_v1.yaml")
     parser.add_argument("--override", action="append", default=[], help="Explicit profile override (key=value)")
     events = parser.add_mutually_exclusive_group()
     events.add_argument("--events", action="store_true", help="Require and apply event calendar")
@@ -117,7 +126,7 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print resolved input-window and per-run A3 gate diagnostics",
     )
-    parser.add_argument("--spread-bps", type=float, default=SPREAD_BPS)
+    parser.add_argument("--spread-bps", type=float, default=None)
     parser.add_argument(
         "--commission-per-unit",
         type=float,
@@ -383,12 +392,91 @@ def _load_pretrained_component(component_class, identifier: str, label: str):
 
     print(f"Loading {label} from {location}...", flush=True)
     started = time.perf_counter()
-    component = component_class.from_pretrained(
-        source,
-        local_files_only=local_files_only,
-    )
+    try:
+        component = component_class.from_pretrained(
+            source,
+            local_files_only=local_files_only,
+        )
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(
+            f"Unable to load pretrained {label} {identifier!r}; required weights "
+            "are absent or unavailable. Supply a valid local checkpoint or "
+            "restore Hub access, then provide its SHA-256 pin."
+        ) from error
     print(f"Loaded {label} in {time.perf_counter() - started:.1f}s.", flush=True)
     return component
+
+
+def _resolve_profile_settings(
+    args: argparse.Namespace,
+    profile: StrategyProfile,
+) -> tuple[dict[str, object], tuple[str, ...]]:
+    profile_values: dict[str, object] = {
+        "symbol": profile.symbol,
+        "timeframe": profile.timeframe,
+        "lookback": profile.lookback,
+        "pred_len": profile.pred_len,
+        "risk_window": profile.risk_window,
+        "n_paths": profile.n_paths,
+        "spread_bps": profile.spread_bps,
+        "volatility_target": profile.volatility_target,
+        "volatility_min_multiplier": profile.volatility_min_multiplier,
+        "volatility_max_multiplier": profile.volatility_max_multiplier,
+        "taker_fee_bps": profile.taker_fee_bps,
+        "maker_fee_bps": profile.maker_fee_bps,
+        "funding_drag_bps_per_8h": profile.funding_drag_bps_per_8h,
+    }
+    converters = {
+        "symbol": str,
+        "timeframe": str,
+        "lookback": int,
+        "pred_len": int,
+        "risk_window": int,
+        "n_paths": int,
+        "spread_bps": float,
+        "volatility_target": float,
+        "volatility_min_multiplier": float,
+        "volatility_max_multiplier": float,
+        "taker_fee_bps": float,
+        "maker_fee_bps": float,
+        "funding_drag_bps_per_8h": float,
+    }
+    resolved = dict(profile_values)
+    recorded: dict[str, object] = {}
+    for key in (
+        "symbol",
+        "timeframe",
+        "lookback",
+        "pred_len",
+        "risk_window",
+        "n_paths",
+        "spread_bps",
+        "taker_fee_bps",
+        "maker_fee_bps",
+        "funding_drag_bps_per_8h",
+    ):
+        value = getattr(args, key, None)
+        if value is not None:
+            resolved[key] = value
+            recorded[key] = value
+    for item in tuple(getattr(args, "override", ()) or ()):
+        if not isinstance(item, str) or "=" not in item:
+            raise ValueError(f"Invalid --override {item!r}; expected key=value")
+        key, raw_value = item.split("=", 1)
+        key = key.strip()
+        if key not in converters or not raw_value.strip():
+            raise ValueError(f"Unsupported or empty --override {item!r}")
+        try:
+            value = converters[key](raw_value.strip())
+        except ValueError as error:
+            raise ValueError(f"Invalid value in --override {item!r}") from error
+        if key in recorded and recorded[key] != value:
+            raise ValueError(f"Conflicting values for profile setting {key!r}")
+        resolved[key] = value
+        recorded[key] = value
+    for key, value in resolved.items():
+        setattr(args, key, value)
+    return resolved, tuple(f"{key}={recorded[key]}" for key in sorted(recorded))
 
 
 def build_replay(
@@ -400,6 +488,9 @@ def build_replay(
         raise ValueError("--step must be at least one")
     if args.max_bars is not None and args.max_bars < 1:
         raise ValueError("--max-bars must be positive")
+    profile_path = getattr(args, "profile", PROJECT_ROOT / "config" / "profiles" / "xauusdt_1d_v1.yaml")
+    profile = StrategyProfile.load(profile_path)
+    profile_settings, overrides = _resolve_profile_settings(args, profile)
     if args.spread_bps < 0:
         raise ValueError("--spread-bps cannot be negative")
     if args.commission_per_unit < 0:
@@ -415,19 +506,11 @@ def build_replay(
         timeframe=args.timeframe,
         bar_timestamp_convention=args.bar_timestamp_convention,
     )
-    profile_path = getattr(args, "profile", PROJECT_ROOT / "config" / "profiles" / "xauusd_1d_v1.yaml")
-    profile = StrategyProfile.load(profile_path)
-    overrides = tuple(getattr(args, "override", ()) or ())
+    frame.attrs["gap_report"] = gap_report
     frame.attrs["strategy_profile"] = {
         "name": profile.name,
         "sha256": profile.sha256,
-        "symbol": profile.symbol,
-        "timeframe": profile.timeframe,
-        "lookback": profile.lookback,
-        "pred_len": profile.pred_len,
-        "risk_window": profile.risk_window,
-        "n_paths": profile.n_paths,
-        "spread_bps": profile.spread_bps,
+        **profile_settings,
         "overrides": list(overrides),
         "events": "enabled" if getattr(args, "events", False) else "disabled",
     }
@@ -439,8 +522,8 @@ def build_replay(
             f"CSV has {len(frame)} valid bars; at least {required_rows} are required "
             "for the configured lookback and prediction length."
         )
-    if not 1 <= args.n_paths:
-        raise ValueError("--n-paths must be at least one")
+    if args.n_paths < 100:
+        raise ValueError("--n-paths must be at least 100 for replay inference")
     if args.debug:
         expected_windows = _replay_window_count(
             len(frame),
@@ -458,6 +541,16 @@ def build_replay(
             print("--regenerate will replace the selected input with synthetic OHLCV.")
 
     secret = _load_risk_secret(args.risk_secret_env)
+    for label, digest in (
+        ("--model-sha256", args.model_sha256),
+        ("--tokenizer-sha256", args.tokenizer_sha256),
+    ):
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdefABCDEF" for character in digest)
+        ):
+            raise ValueError(f"{label} is required and must be a SHA-256 hex digest")
     device = _resolve_device(args.device)
     print(f"Preparing Kronos on {device}...", flush=True)
     tokenizer = _load_pretrained_component(
@@ -473,6 +566,12 @@ def build_replay(
         seed=args.seed,
         model_identifier=args.model,
         tokenizer_identifier=args.tokenizer,
+        expected_model_sha256=args.model_sha256,
+        expected_tokenizer_sha256=args.tokenizer_sha256,
+    )
+    frame.attrs["strategy_profile"]["loaded_model_sha256"] = forecaster.model_sha256
+    frame.attrs["strategy_profile"]["loaded_tokenizer_sha256"] = (
+        forecaster.tokenizer_sha256
     )
 
     risk_limits = getattr(args, "risk_limits", None)
@@ -529,6 +628,18 @@ def build_replay(
         commission_per_unit=commission,
         periods_per_year=252,
         max_data_age_seconds=args.max_data_age_seconds,
+        volatility_target=float(profile_settings["volatility_target"]),
+        volatility_min_multiplier=float(
+            profile_settings["volatility_min_multiplier"]
+        ),
+        volatility_max_multiplier=float(
+            profile_settings["volatility_max_multiplier"]
+        ),
+        taker_fee_bps=float(profile_settings["taker_fee_bps"]),
+        maker_fee_bps=float(profile_settings["maker_fee_bps"]),
+        funding_drag_bps_per_8h=float(
+            profile_settings["funding_drag_bps_per_8h"]
+        ),
     )
     runner = ReplayRunner(
         forecaster=forecaster,

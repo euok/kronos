@@ -111,11 +111,32 @@ $env:KRONOS_CONSOLE_UI_ORIGIN = "http://127.0.0.1:5173"
 
 In another terminal, run the frontend from `console\ui` with
 `npm run dev -- --host 127.0.0.1`. For a replay, provide a compatible OHLCV
-CSV; `--max-bars` bounds the input:
+CSV; `--max-bars` bounds the input. Replay now requires state-dict SHA-256 pins
+for both loaded components; provide the hashes verified for the checkpoints:
 
 ```powershell
-.\.venv\Scripts\python.exe run_replay.py --data .\data\historical_prices.csv --max-bars 500
+.\.venv\Scripts\python.exe run_replay.py `
+  --data .\data\historical_prices.csv --max-bars 500 `
+  --model-sha256 $env:KRONOS_MODEL_SHA256 `
+  --tokenizer-sha256 $env:KRONOS_TOKENIZER_SHA256
 ```
+
+For Binance USDs-M futures research targeting `XAUUSDT`, use
+`tools\fetch_binance_klines.py`. It fetches chunked `/fapi/v1/klines` candles
+and aligned 8-hour `/fapi/v1/fundingRate` history, normalizes `openTime` to UTC
+start timestamps, checks gaps/duplicates/outliers, and writes Parquet plus
+SHA-256 manifests and QA JSON. The default public host is
+`https://fapi.binance.com`; `--base-url` may select a configured demo host:
+
+```powershell
+.\.venv\Scripts\python.exe tools\fetch_binance_klines.py --output-dir .\data\binance --interval 1m
+```
+
+Use `--fixture <binance-response.json>` to exercise the parser and writers fully
+offline. Pytest never invokes Binance network endpoints. The `research` package contains shared-exit baselines,
+purged/embargoed walk-forward folds, and performance/cost-stress/shock reports;
+the report functions consume supplied historical shock windows and do not
+fabricate market data.
 
 A local mock-broker historical soak can be bounded with:
 

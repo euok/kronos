@@ -1,0 +1,14 @@
+name: xauusdt_1d_v1
+symbol: XAUUSDT
+timeframe: 1d
+lookback: 400
+pred_len: 120
+risk_window: 250
+n_paths: 100
+spread_bps: 1.0
+volatility_target: 0.01
+volatility_min_multiplier: 0.5
+volatility_max_multiplier: 1.25
+taker_fee_bps: 0.02
+maker_fee_bps: 0.02
+funding_drag_bps_per_8h: 0.0
