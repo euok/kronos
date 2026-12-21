@@ -814,6 +814,17 @@
           "exit": {
             "$ref": "#/components/schemas/ExitTrace"
           },
+          "forecast_seed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forecast Seed"
+          },
           "forecaster": {
             "$ref": "#/components/schemas/ForecastArtifact"
           },
@@ -1108,6 +1119,18 @@
             "title": "Bands",
             "type": "array"
           },
+          "barrier_probabilities": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Barrier Probabilities"
+          },
           "calibration_observation_count": {
             "anyOf": [
               {
@@ -1118,6 +1141,53 @@
               }
             ],
             "title": "Calibration Observation Count"
+          },
+          "health": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Health"
+          },
+          "monte_carlo_standard_error": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monte Carlo Standard Error"
+          },
+          "path_trade_metrics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Trade Metrics"
+          },
+          "sampling": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sampling"
           },
           "uncertainty": {
             "additionalProperties": true,
@@ -1880,6 +1950,15 @@
       "ReplayJobRequest": {
         "additionalProperties": false,
         "properties": {
+          "bar_timestamp_convention": {
+            "default": "start",
+            "enum": [
+              "start",
+              "end"
+            ],
+            "title": "Bar Timestamp Convention",
+            "type": "string"
+          },
           "bars": {
             "anyOf": [
               {
@@ -1938,11 +2017,19 @@
             "type": "string"
           },
           "n_paths": {
-            "default": 30,
+            "default": 100,
             "maximum": 10000.0,
             "minimum": 1.0,
             "title": "N Paths",
             "type": "integer"
+          },
+          "overrides": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "title": "Overrides",
+            "type": "array"
           },
           "pred_len": {
             "default": 120,
@@ -1951,11 +2038,24 @@
             "title": "Pred Len",
             "type": "integer"
           },
+          "profile": {
+            "default": "config/profiles/xauusd_1d_v1.yaml",
+            "maxLength": 240,
+            "title": "Profile",
+            "type": "string"
+          },
           "risk_profile": {
             "const": "default",
             "default": "default",
             "title": "Risk Profile",
             "type": "string"
+          },
+          "risk_window": {
+            "default": 250,
+            "maximum": 100000.0,
+            "minimum": 250.0,
+            "title": "Risk Window",
+            "type": "integer"
           },
           "seed": {
             "default": 42,
@@ -1983,6 +2083,20 @@
             "maxLength": 32,
             "minLength": 1,
             "title": "Symbol",
+            "type": "string"
+          },
+          "timeframe": {
+            "default": "1d",
+            "enum": [
+              "1m",
+              "5m",
+              "15m",
+              "30m",
+              "1h",
+              "4h",
+              "1d"
+            ],
+            "title": "Timeframe",
             "type": "string"
           },
           "tokenizer": {
@@ -3096,6 +3210,13 @@
             ],
             "title": "Error Code"
           },
+          "explicit_overrides": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Explicit Overrides",
+            "type": "array"
+          },
           "model_revision": {
             "title": "Model Revision",
             "type": "string"
@@ -3140,6 +3261,17 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "strategy_profile_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strategy Profile Sha256"
           },
           "tokenizer_revision": {
             "title": "Tokenizer Revision",
@@ -3419,9 +3551,69 @@
             "title": "Approved",
             "type": "boolean"
           },
+          "calibration_multiplier": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calibration Multiplier"
+          },
+          "calibration_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "GREEN",
+                  "AMBER",
+                  "RED"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calibration State"
+          },
+          "effective_sizing_multiplier": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Sizing Multiplier"
+          },
           "efficiency_ratio": {
             "title": "Efficiency Ratio",
             "type": "number"
+          },
+          "ev_net_fraction": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ev Net Fraction"
+          },
+          "ev_unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ev Unit"
           },
           "kronos_edge": {
             "title": "Kronos Edge",
@@ -3443,6 +3635,50 @@
             "title": "Normalized Entropy",
             "type": "number"
           },
+          "p_H": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P H"
+          },
+          "p_S": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P S"
+          },
+          "p_T": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P T"
+          },
+          "p_T_wilson_lower_95": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P T Wilson Lower 95"
+          },
           "permutation_entropy": {
             "title": "Permutation Entropy",
             "type": "number"
@@ -3461,6 +3697,17 @@
           "round_trip_cost": {
             "title": "Round Trip Cost",
             "type": "number"
+          },
+          "se_mc": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Se Mc"
           },
           "setup": {
             "anyOf": [
@@ -3481,6 +3728,17 @@
           "sigma_alpha": {
             "title": "Sigma Alpha",
             "type": "number"
+          },
+          "volatility_multiplier": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volatility Multiplier"
           }
         },
         "required": [

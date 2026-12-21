@@ -401,7 +401,10 @@ def auto_regressive_inference(
     sample_count=5,
     verbose=False,
     encoded_context=None,
+    return_samples=False,
 ):
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 1:
+        raise ValueError("sample_count must be a positive integer")
     with torch.no_grad():
         x = torch.clip(x, -clip, clip)
 
@@ -431,6 +434,11 @@ def auto_regressive_inference(
         y_stamp = y_stamp.to(device)
 
         x_token = encoded_context
+        if x_token is not None and sample_count > 1:
+            x_token = tuple(
+                tokens.repeat_interleave(sample_count, dim=0)
+                for tokens in x_token
+            )
         if x_token is None:
             x_token = tokenizer.encode(x, half=True)
         
@@ -501,9 +509,7 @@ def auto_regressive_inference(
         z = tokenizer.decode(input_tokens, half=True)
         z = z.reshape(-1, sample_count, z.size(1), z.size(2))
         preds = z.cpu().numpy()
-        preds = np.mean(preds, axis=1)
-
-        return preds
+        return preds if return_samples else np.mean(preds, axis=1)
 
 
 def calc_time_stamps(x_timestamp):

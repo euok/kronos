@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,10 +13,12 @@ from run_replay import (
     _replay_diagnostics,
     _replay_window_count,
     _load_risk_secret,
+    _resolve_profile_settings,
     main,
     generate_synthetic_csv,
 )
 from services.replay.replay_runner import load_market_data
+from services.strategy_profile import StrategyProfile
 
 
 def test_synthetic_csv_generator_produces_default_replay_input(tmp_path):
@@ -85,6 +88,38 @@ def test_replay_cli_exposes_bar_generation_and_stride_options():
     assert configured.step == 8
     assert configured.regenerate is True
     assert configured.debug is True
+
+
+def test_profile_settings_resolve_defaults_and_explicit_overrides():
+    profile = StrategyProfile.load(
+        Path(__file__).parents[1] / "config" / "profiles" / "xauusd_1d_v1.yaml"
+    )
+    args = _arguments([
+        "--override",
+        "n_paths=128",
+        "--override",
+        "volatility_target=0.02",
+    ])
+
+    settings, overrides = _resolve_profile_settings(args, profile)
+
+    assert settings["lookback"] == profile.lookback
+    assert settings["n_paths"] == 128
+    assert settings["volatility_target"] == pytest.approx(0.02)
+    assert overrides == ("n_paths=128", "volatility_target=0.02")
+
+
+def test_profile_settings_reject_conflicting_or_unknown_overrides():
+    profile = StrategyProfile.load(
+        Path(__file__).parents[1] / "config" / "profiles" / "xauusd_1d_v1.yaml"
+    )
+    conflicting = _arguments(["--lookback", "500", "--override", "lookback=400"])
+    with pytest.raises(ValueError, match="Conflicting"):
+        _resolve_profile_settings(conflicting, profile)
+
+    unknown = _arguments(["--override", "unsupported=1"])
+    with pytest.raises(ValueError, match="Unsupported"):
+        _resolve_profile_settings(unknown, profile)
 
 
 def test_replay_window_count_uses_available_rows_and_stride():
@@ -232,3 +267,13 @@ def test_model_loader_allows_download_when_hub_cache_is_incomplete(monkeypatch):
     _load_pretrained_component(FakeComponent, "NeoQuasar/Kronos-small", "model")
 
     assert calls == [("NeoQuasar/Kronos-small", False)]
+
+
+def test_model_loader_reports_missing_pretrained_weights_explicitly():
+    class MissingComponent:
+        @classmethod
+        def from_pretrained(cls, source, *, local_files_only):
+            raise OSError("checkpoint missing")
+
+    with pytest.raises(RuntimeError, match="required weights are absent"):
+        _load_pretrained_component(MissingComponent, "missing/model", "model")

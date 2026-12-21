@@ -269,6 +269,73 @@ def test_end_to_end_replay_audits_each_component_and_reports_performance(tmp_pat
         oms.shutdown()
 
 
+def test_replay_records_forecast_outcomes_only_after_horizon_expiry(tmp_path):
+    class OutcomeRecorder(MockForecaster):
+        def __init__(self):
+            self.events = []
+
+        def forecast(self, **kwargs):
+            result = super().forecast(**kwargs)
+            self.events.append(("forecast", float(kwargs["bars_df"]["close"].iloc[-1])))
+            return result
+
+        def record_outcome(self, forecast, actual_close):
+            self.events.append(("outcome", np.asarray(actual_close).copy()))
+
+    runner, oms, broker, audit = make_runner(tmp_path / "maturity.jsonl")
+    recorder = OutcomeRecorder()
+    runner.forecaster = recorder
+    data = market_data()
+    try:
+        runner.run(data, symbol="TEST", seed=29)
+        assert [event[0] for event in recorder.events[:3]] == [
+            "forecast",
+            "forecast",
+            "outcome",
+        ]
+        np.testing.assert_array_equal(
+            recorder.events[2][1],
+            data["close"].to_numpy(dtype=float)[3:5],
+        )
+        assert sum(event[0] == "outcome" for event in recorder.events) == sum(
+            event[0] == "forecast" for event in recorder.events
+        )
+    finally:
+        oms.shutdown()
+
+
+def test_replay_does_not_calibrate_forecasts_when_halted_before_expiry(tmp_path):
+    class OutcomeRecorder(MockForecaster):
+        def __init__(self):
+            self.forecasts = 0
+            self.outcomes = 0
+
+        def forecast(self, **kwargs):
+            self.forecasts += 1
+            return super().forecast(**kwargs)
+
+        def record_outcome(self, forecast, actual_close):
+            self.outcomes += 1
+
+    calls = 0
+
+    def halt_at_second_decision():
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    runner, oms, _, _ = make_runner(tmp_path / "immature.jsonl")
+    recorder = OutcomeRecorder()
+    runner.forecaster = recorder
+    runner.stop_requested = halt_at_second_decision
+    try:
+        runner.run(market_data(), symbol="TEST", seed=30)
+        assert recorder.forecasts == 1
+        assert recorder.outcomes == 0
+    finally:
+        oms.shutdown()
+
+
 def test_replay_realizes_pnl_only_on_the_actual_exit_bar(tmp_path, monkeypatch):
     runner, oms, _, _ = make_runner(tmp_path / "sequential-exits.jsonl")
     observed_contexts = []

@@ -149,11 +149,11 @@ def test_health_monitor_tracks_rolling_coverage_and_hit_rate():
     monitor.update(covered=False, hit=True)
     monitor.update(covered=True, hit=True)
 
-    assert monitor.summary() == {
-        "observation_count": 2,
-        "rolling_coverage": 0.5,
-        "rolling_hit_rate": 1.0,
-    }
+    summary = monitor.summary()
+    assert summary["observation_count"] == 2
+    assert summary["rolling_coverage"] == 0.5
+    assert summary["rolling_hit_rate"] == 1.0
+    assert summary["state"] == "GREEN"
 
 
 def test_seed_generators_repeat_python_numpy_and_torch_sequences():
@@ -183,16 +183,16 @@ def test_forecast_runs_independent_single_path_samples(monkeypatch):
         top_p,
         sample_count,
         verbose,
+        return_samples=False,
     ):
         calls.append(sample_count)
-        forecast = np.zeros((1, pred_len, 6), dtype=np.float32)
-        forecast[0, :, :4] = np.array(
-            [
-                [0.1 * len(calls), 0.2 * len(calls), 0.0, 0.1 * len(calls)]
-                for _ in range(pred_len)
-            ],
-            dtype=np.float32,
-        )
+        forecast = np.zeros((1, sample_count, pred_len, 6), dtype=np.float32)
+        for sample_index in range(sample_count):
+            value = 0.1 * (sample_index + 1)
+            forecast[0, sample_index, :, :4] = np.tile(
+                [value, value * 2, 0.0, value],
+                (pred_len, 1),
+            )
         return forecast
 
     monkeypatch.setattr(forecaster_service, "auto_regressive_inference", fake_inference)
@@ -209,7 +209,7 @@ def test_forecast_runs_independent_single_path_samples(monkeypatch):
 
     forecast = forecaster.forecast(make_bars(), x_ts, y_ts, pred_len=4)
 
-    assert calls == [1, 1, 1]
+    assert calls == [3]
     assert forecast["n_paths"] == 3
     assert len(forecast["paths"]) == 3
     assert all(list(path.columns) == ["open", "high", "low", "close"] for path in forecast["paths"])
@@ -249,10 +249,11 @@ def test_forecast_reuses_encoded_history_across_independent_paths(monkeypatch):
         top_p,
         sample_count,
         verbose,
+        return_samples=False,
         encoded_context=None,
     ):
         encoded_contexts.append(encoded_context)
-        return np.zeros((1, pred_len, 6), dtype=np.float32)
+        return np.zeros((1, sample_count, pred_len, 6), dtype=np.float32)
 
     monkeypatch.setattr(
         forecaster_service,
@@ -272,8 +273,7 @@ def test_forecast_reuses_encoded_history_across_independent_paths(monkeypatch):
     forecast = forecaster.forecast(make_bars(), x_ts, y_ts, pred_len=2)
 
     assert len(tokenizer.encoded_inputs) == 1
-    assert len(encoded_contexts) == 3
-    assert all(value is encoded_contexts[0] for value in encoded_contexts)
+    assert len(encoded_contexts) == 1
     assert len(forecast["paths"]) == 3
 
 
@@ -451,7 +451,7 @@ def test_prediction_horizon_rejects_ambiguous_or_incomplete_shapes(sampled, mess
 
 def test_forecast_records_calibration_and_health_outcome(monkeypatch):
     def fake_inference(*args, **kwargs):
-        return np.ones((1, 2, 6), dtype=np.float32)
+        return np.ones((1, kwargs["sample_count"], 2, 6), dtype=np.float32)
 
     monkeypatch.setattr(forecaster_service, "auto_regressive_inference", fake_inference)
     calibrator = ConformalCalibrator()

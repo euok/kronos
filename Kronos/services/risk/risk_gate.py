@@ -558,11 +558,11 @@ class RiskGate:
         var = float(np.quantile(losses, self.limits.var_confidence, method="higher"))
         tail_losses = losses[losses >= var]
         es = float(np.mean(tail_losses))
-        cumulative_risk = (
-            context.open_position_risk
-            + context.open_risk_to_stop
-            + proposed_loss
+        open_risk = max(
+            context.open_position_risk,
+            context.open_risk_to_stop,
         )
+        cumulative_risk = open_risk + proposed_loss
         return (
             max(0.0, var) + cumulative_risk,
             max(0.0, es) + cumulative_risk,

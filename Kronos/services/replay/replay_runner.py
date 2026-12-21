@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import hashlib
 import time
 import uuid
 from collections import deque
@@ -966,7 +967,7 @@ class LiveCycleProvider:
             "recent_signal_rejections": rejection_reasons,
             "open_positions": self._open_position_count(),
             "equity": self.equity,
-            "daily_pnl": self.daily_pnl.get(now.date(), 0.0),
+            "daily_pnl": self.daily_pnl.get(fx_day(now), 0.0),
         }
 
     def _risk_context(
@@ -982,8 +983,6 @@ class LiveCycleProvider:
         ).total_seconds() >= 60:
             self.order_times.popleft()
         returns = bars["close"].pct_change().dropna().to_numpy(dtype=float)
-        if returns.size == 0:
-            returns = np.asarray([0.0])
         open_risk = sum(
             trade.managed.remaining_units
             * trade.managed.risk_unit
@@ -1009,7 +1008,7 @@ class LiveCycleProvider:
             )
         return RiskContext(
             equity=self.equity,
-            daily_pnl=self.daily_pnl.get(now.date(), 0.0),
+            daily_pnl=self.daily_pnl.get(fx_day(now), 0.0),
             peak_equity=self.peak_equity,
             open_positions=self._open_position_count(),
             orders_last_minute=len(self.order_times),
@@ -1064,7 +1063,7 @@ class LiveCycleProvider:
         )
         self.equity += pnl
         self.peak_equity = max(self.peak_equity, self.equity)
-        date_key = _utc_datetime(timestamp).date()
+        date_key = fx_day(_utc_datetime(timestamp))
         self.daily_pnl[date_key] = self.daily_pnl.get(date_key, 0.0) + pnl
         later_closes = bars.loc[bars.index > active.entry_timestamp, "close"]
         tca_record = tca_tracker.record(
@@ -1163,6 +1162,12 @@ class ReplayConfig:
     exit_slippage_per_unit: float = 0.0
     spread_multiplier: float = 1.0
     stop_tick_stress: int = 0
+    volatility_target: float = 0.01
+    volatility_min_multiplier: float = 0.5
+    volatility_max_multiplier: float = 1.25
+    taker_fee_bps: float = 0.0
+    maker_fee_bps: float = 0.0
+    funding_drag_bps_per_8h: float = 0.0
     periods_per_year: int = 252
     max_data_age_seconds: float = 86_400.0
     max_hold_bars: int | None = None
@@ -1188,6 +1193,12 @@ class ReplayConfig:
             "commission_per_unit",
             "exit_slippage_per_unit",
             "max_data_age_seconds",
+            "volatility_target",
+            "volatility_min_multiplier",
+            "volatility_max_multiplier",
+            "taker_fee_bps",
+            "maker_fee_bps",
+            "funding_drag_bps_per_8h",
         ):
             value = getattr(self, name)
             if not math.isfinite(value):
@@ -1196,6 +1207,12 @@ class ReplayConfig:
             raise ValueError("initial_equity and contract_value must be positive")
         if not 0 < self.risk_pct <= 1:
             raise ValueError("risk_pct must be in (0, 1]")
+        if (
+            self.volatility_target <= 0
+            or self.volatility_min_multiplier <= 0
+            or self.volatility_min_multiplier > self.volatility_max_multiplier
+        ):
+            raise ValueError("volatility target and multiplier bounds are invalid")
         if any(
             getattr(self, name) < 0
             for name in (
@@ -1206,6 +1223,9 @@ class ReplayConfig:
                 "max_spread",
                 "commission_per_unit",
                 "exit_slippage_per_unit",
+                "taker_fee_bps",
+                "maker_fee_bps",
+                "funding_drag_bps_per_8h",
             )
         ):
             raise ValueError("Costs and slippage limits cannot be negative")
@@ -1353,6 +1373,13 @@ def _forecast_artifact(
             else None
         ),
         "uncertainty": uncertainty,
+        "barrier_probabilities": summary.get("barrier_probabilities"),
+        "path_trade_metrics": summary.get("path_trade_metrics"),
+        "monte_carlo_standard_error": summary.get(
+            "monte_carlo_standard_error"
+        ),
+        "sampling": forecast.get("sampling"),
+        "health": forecast.get("health"),
     }
     return artifact
 
@@ -1371,9 +1398,19 @@ def summarize_forecast_for_audit(
     )
     raw_summary = forecast.get("summary")
     if isinstance(raw_summary, Mapping):
-        for key in ("path_count", "confidence_score"):
+        for key in (
+            "path_count",
+            "confidence_score",
+            "barrier_probabilities",
+            "path_trade_metrics",
+            "monte_carlo_standard_error",
+        ):
             value = raw_summary.get(key)
-            if (
+            if isinstance(value, Mapping) and key in {
+                "barrier_probabilities", "path_trade_metrics"
+            }:
+                compact_summary[key] = value
+            elif (
                 isinstance(value, (int, float, np.integer, np.floating))
                 and not isinstance(value, (bool, np.bool_))
                 and math.isfinite(float(value))
@@ -1388,12 +1425,18 @@ def summarize_forecast_for_audit(
     for key in (
         "model_fingerprint",
         "model_version",
+        "model_sha256",
+        "tokenizer_sha256",
         "n_paths",
         "pred_len",
+        "sampling",
+        "health",
         "stochastic_probe",
     ):
         value = forecast.get(key)
-        if isinstance(value, (str, int, float)) and (
+        if isinstance(value, Mapping) and key in {"sampling", "health"}:
+            audit_forecast[key] = dict(value)
+        elif isinstance(value, (str, int, float)) and (
             not isinstance(value, float) or math.isfinite(value)
         ):
             audit_forecast[key] = value
@@ -1857,7 +1900,27 @@ class ReplayRunner:
         processed_windows = 0
         halted_by_kill_switch = False
         active_positions: list[_ActiveReplayPosition] = []
+        pending_forecasts: list[tuple[int, dict[str, Any]]] = []
         last_processed_bar = -1
+
+        def record_matured_forecasts(before_index: int, *, flush: bool = False) -> None:
+            record_outcome = getattr(self.forecaster, "record_outcome", None)
+            if not callable(record_outcome):
+                pending_forecasts.clear()
+                return
+            remaining: list[tuple[int, dict[str, Any]]] = []
+            for expiry_index, forecast_result in pending_forecasts:
+                if expiry_index > last_processed_bar:
+                    if not flush:
+                        remaining.append((expiry_index, forecast_result))
+                    continue
+                if not flush and expiry_index >= before_index:
+                    remaining.append((expiry_index, forecast_result))
+                    continue
+                start_index = int(forecast_result["_outcome_start_index"])
+                actual = close_values[start_index : expiry_index + 1]
+                record_outcome(forecast_result, actual)
+            pending_forecasts[:] = remaining
 
         def publish_telemetry(
             *,
@@ -1876,7 +1939,7 @@ class ReplayRunner:
             self.telemetry_callback({
                 "timestamp": now.isoformat(),
                 "equity": equity,
-                "daily_pnl": daily_pnl_by_date.get(now.date(), 0.0),
+                "daily_pnl": daily_pnl_by_date.get(fx_day(now), 0.0),
                 "peak_equity": peak_equity,
                 "drawdown_pct": drawdown,
                 "drawdown_tier": drawdown_tier,
@@ -1931,7 +1994,7 @@ class ReplayRunner:
                 active.pnl += realized_pnl
                 equity += realized_pnl
                 peak_equity = max(peak_equity, equity)
-                date_key = _utc_datetime(timestamp).date()
+                date_key = fx_day(_utc_datetime(timestamp))
                 daily_pnl_by_date[date_key] = (
                     daily_pnl_by_date.get(date_key, 0.0) + realized_pnl
                 )
@@ -2076,6 +2139,7 @@ class ReplayRunner:
 
         for completed, cursor in enumerate(cursors, start=1):
             advance_positions_through(cursor - 1)
+            record_matured_forecasts(cursor)
             if self.stop_requested is not None and self.stop_requested():
                 for active in list(active_positions):
                     action = exit_supervisor.force_close(
@@ -2104,6 +2168,16 @@ class ReplayRunner:
             processed_windows += 1
             publish_telemetry(now=now)
             decision_id = f"{run_id}:{symbol}:{cursor}"
+            decision_seed = int.from_bytes(
+                hashlib.sha256(
+                    f"{seed}:{symbol}:{pd.Timestamp(now).isoformat()}".encode("utf-8")
+                ).digest()[:4],
+                "big",
+            )
+            seed_generators(decision_seed)
+            set_forecaster_seed = getattr(self.forecaster, "set_seed", None)
+            if callable(set_forecaster_seed):
+                set_forecaster_seed(decision_seed)
             decision_trace: dict[str, Any] = {
                 "decision_id": decision_id,
                 "symbol": symbol,
@@ -2113,6 +2187,7 @@ class ReplayRunner:
                 "rejection_stage": None,
                 "rejection_reasons": [],
                 "forecaster": {},
+                "forecast_seed": decision_seed,
                 "macro": {},
                 "trigger": {},
                 "risk_gate": {"evaluated": False, "checks": []},
@@ -2138,6 +2213,12 @@ class ReplayRunner:
                     pred_len=self.config.pred_len,
                 )
             )
+            if isinstance(forecast, dict):
+                outcome_forecast = dict(forecast)
+                outcome_forecast["_outcome_start_index"] = cursor
+                pending_forecasts.append(
+                    (cursor + self.config.pred_len - 1, outcome_forecast)
+                )
             decision_trace["forecaster"] = _forecast_artifact(
                 forecast,
                 future_timestamps,
@@ -2232,6 +2313,19 @@ class ReplayRunner:
             if self.trigger_evaluator is evaluate_trade_setup:
                 trigger_options["instrument_spec"] = instrument_spec
                 trigger_options["pred_len"] = self.config.pred_len
+                trigger_options["volatility_target"] = self.config.volatility_target
+                trigger_options["volatility_min_multiplier"] = (
+                    self.config.volatility_min_multiplier
+                )
+                trigger_options["volatility_max_multiplier"] = (
+                    self.config.volatility_max_multiplier
+                )
+                trigger_options["taker_fee_bps"] = self.config.taker_fee_bps
+                trigger_options["maker_fee_bps"] = self.config.maker_fee_bps
+                trigger_options["funding_drag_bps_per_8h"] = (
+                    self.config.funding_drag_bps_per_8h
+                )
+                trigger_options["timeframe"] = self.config.timeframe
             trigger_decision, latency = self._timed(
                 lambda: self.trigger_evaluator(
                     forecast,
@@ -2279,6 +2373,21 @@ class ReplayRunner:
                 "permutation_entropy": trigger_decision.permutation_entropy,
                 "efficiency_ratio": trigger_decision.efficiency_ratio,
                 "regime_label": trigger_decision.regime_label,
+                "p_T": trigger_decision.p_T,
+                "p_S": trigger_decision.p_S,
+                "p_H": trigger_decision.p_H,
+                "ev_net_fraction": trigger_decision.ev_net_fraction,
+                "ev_unit": trigger_decision.ev_unit,
+                "se_mc": trigger_decision.se_mc,
+                "p_T_wilson_lower_95": trigger_decision.p_T_wilson_lower_95,
+                "volatility_multiplier": trigger_decision.volatility_multiplier,
+                "calibration_state": trigger_decision.calibration_state,
+                "calibration_multiplier": trigger_decision.calibration_multiplier,
+                "effective_sizing_multiplier": (
+                    trigger_decision.volatility_multiplier
+                    * trigger_decision.regime_multiplier
+                    * trigger_decision.calibration_multiplier
+                ),
             }
             current_bar["efficiency_ratio"] = trigger_decision.efficiency_ratio
             self.audit.record(
@@ -2335,7 +2444,7 @@ class ReplayRunner:
             )
             mtm_equity = equity
             open_risk_to_stop = 0.0
-            current_mark = float(frame["close"].iloc[cursor])
+            current_mark = float(frame["close"].iloc[cursor - 1])
             for active in active_positions:
                 side_multiplier = 1.0 if active.managed.side == "long" else -1.0
                 unrealized = (
@@ -2354,7 +2463,7 @@ class ReplayRunner:
                 )
             risk_context = RiskContext(
                 equity=equity,
-                daily_pnl=daily_pnl_by_date.get(now.date(), 0.0),
+                daily_pnl=daily_pnl_by_date.get(fx_day(now), 0.0),
                 peak_equity=peak_equity,
                 open_positions=len(active_positions),
                 orders_last_minute=len(order_times),
@@ -2366,13 +2475,7 @@ class ReplayRunner:
                 heartbeat_timestamp=now,
                 max_data_age_seconds=self.config.max_data_age_seconds,
                 reconciliation_halted=self.oms.reconciliation_halted,
-                open_position_risk=sum(
-                    active.managed.remaining_units
-                    * active.managed.risk_unit
-                    * self.config.contract_value
-                    * float(instrument_spec.contract_multiplier)
-                    for active in active_positions
-                ),
+                open_position_risk=open_risk_to_stop,
                 mtm_equity=mtm_equity,
                 open_risk_to_stop=open_risk_to_stop,
                 fx_day=fx_day(now),
@@ -2383,7 +2486,12 @@ class ReplayRunner:
                     risk_context,
                     decision_id=decision_id,
                     symbol=symbol,
-                    risk_pct=self.config.risk_pct,
+                    risk_pct=(
+                        self.config.risk_pct
+                        * trigger_decision.volatility_multiplier
+                        * trigger_decision.regime_multiplier
+                        * trigger_decision.calibration_multiplier
+                    ),
                     contract_value=self.config.contract_value,
                     max_slippage=self.config.max_slippage,
                 )
@@ -2626,6 +2734,8 @@ class ReplayRunner:
                     float(frame["close"].iloc[-1]),
                 )
                 record_exit_actions(active, len(frame) - 1, (action,))
+
+        record_matured_forecasts(len(frame), flush=True)
 
         if progress_callback is not None:
             progress_callback(

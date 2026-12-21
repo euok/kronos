@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import torch
+from scipy.stats import spearmanr
 
 from model.kronos import auto_regressive_inference, calc_time_stamps
 
@@ -47,6 +48,7 @@ class ConformalCalibrator:
         if window_size < 1:
             raise ValueError("window_size must be positive")
         self.coverage = float(coverage)
+        self.base_coverage = float(coverage)
         self.window_size = int(window_size)
         self._absolute_errors: dict[int, deque[float]] = defaultdict(
             lambda: deque(maxlen=self.window_size)
@@ -104,24 +106,150 @@ class ConformalCalibrator:
         bounds = self.error_bounds(lower_values.size)
         return lower_values - bounds, upper_values + bounds
 
+    def set_adaptive_coverage(self, state: str) -> None:
+        if state not in {"GREEN", "AMBER", "RED"}:
+            raise ValueError("calibration state must be GREEN, AMBER, or RED")
+        increase = {"GREEN": 0.0, "AMBER": 0.025, "RED": 0.05}[state]
+        self.coverage = min(0.99, self.base_coverage + increase)
+
 
 class ForecasterHealthMonitor:
-    """Rolling stub for empirical interval coverage and directional hit rates."""
+    """Rolling forecast calibration metrics and conservative health state."""
 
-    def __init__(self, window_size: int = 1000) -> None:
-        if window_size < 1:
-            raise ValueError("window_size must be positive")
+    def __init__(
+        self,
+        window_size: int = 1000,
+        *,
+        target_coverage: float = 0.9,
+        minimum_observations: int = 30,
+        recovery_observations: int = 3,
+    ) -> None:
+        if window_size < 1 or minimum_observations < 1 or recovery_observations < 1:
+            raise ValueError("health-monitor counts must be positive")
+        if not 0 < target_coverage < 1:
+            raise ValueError("target_coverage must be between 0 and 1")
+        self.target_coverage = float(target_coverage)
+        self.minimum_observations = int(minimum_observations)
+        self.recovery_observations = int(recovery_observations)
         self._coverage: deque[bool] = deque(maxlen=window_size)
         self._hits: deque[bool] = deque(maxlen=window_size)
+        self._predicted: deque[float] = deque(maxlen=window_size)
+        self._actual: deque[float] = deque(maxlen=window_size)
+        self._probability_up: deque[float] = deque(maxlen=window_size)
+        self._probability_outcomes: deque[bool] = deque(maxlen=window_size)
+        self._state = "GREEN"
+        self._recovery_count = 0
 
-    def update(self, *, covered: bool, hit: bool) -> None:
-        """Record whether an outcome was within its interval and direction was right."""
+    def update(
+        self,
+        *,
+        covered: bool,
+        hit: bool,
+        predicted_return: float | None = None,
+        actual_return: float | None = None,
+        probability_up: float | None = None,
+    ) -> None:
+        """Record one matured forecast outcome and update its demotion state."""
         self._coverage.append(bool(covered))
         self._hits.append(bool(hit))
+        if predicted_return is not None or actual_return is not None:
+            if predicted_return is None or actual_return is None:
+                raise ValueError("predicted_return and actual_return must be supplied together")
+            if not math.isfinite(predicted_return) or not math.isfinite(actual_return):
+                raise ValueError("forecast returns must be finite")
+            self._predicted.append(float(predicted_return))
+            self._actual.append(float(actual_return))
+        if probability_up is not None:
+            if not math.isfinite(probability_up) or not 0 <= probability_up <= 1:
+                raise ValueError("probability_up must be in [0, 1]")
+            if actual_return is None:
+                raise ValueError("probability_up requires its realized actual_return")
+            self._probability_up.append(float(probability_up))
+            self._probability_outcomes.append(bool(actual_return > 0))
+        self._update_state()
+
+    @staticmethod
+    def _wilson_interval(successes: int, count: int) -> tuple[float, float] | None:
+        if count == 0:
+            return None
+        z = 1.959963984540054
+        observed = successes / count
+        denominator = 1 + z * z / count
+        center = (observed + z * z / (2 * count)) / denominator
+        radius = (
+            z
+            * math.sqrt(observed * (1 - observed) / count + z * z / (4 * count * count))
+            / denominator
+        )
+        return max(0.0, center - radius), min(1.0, center + radius)
+
+    def _ece(self) -> float | None:
+        if not self._probability_up:
+            return None
+        probabilities = np.asarray(self._probability_up, dtype=float)
+        actual_up = np.asarray(self._probability_outcomes, dtype=bool)
+        bins = np.minimum((probabilities * 10).astype(int), 9)
+        return float(sum(
+            np.count_nonzero(bins == index) / len(bins)
+            * abs(
+                float(np.mean(probabilities[bins == index]))
+                - float(np.mean(actual_up[bins == index]))
+            )
+            for index in range(10)
+            if np.any(bins == index)
+        ))
+
+    def _metrics(self) -> tuple[tuple[float, float] | None, float | None, float | None]:
+        interval = self._wilson_interval(
+            sum(self._coverage), len(self._coverage)
+        )
+        ic = None
+        if (
+            len(self._predicted) >= 2
+            and np.ptp(self._predicted) > 0
+            and np.ptp(self._actual) > 0
+        ):
+            result = spearmanr(self._predicted, self._actual)
+            if np.isfinite(result.statistic):
+                ic = float(result.statistic)
+        return interval, ic, self._ece()
+
+    def _update_state(self) -> None:
+        if len(self._coverage) < self.minimum_observations:
+            return
+        interval, ic, ece = self._metrics()
+        if interval is None:
+            return
+        if interval[1] < self.target_coverage - 0.15 or (
+            ece is not None and ece > 0.25
+        ) or (ic is not None and ic < -0.1):
+            candidate = "RED"
+        elif interval[0] <= self.target_coverage <= interval[1] and (
+            ece is None or ece <= 0.10
+        ) and (ic is None or ic >= 0):
+            candidate = "GREEN"
+        else:
+            candidate = "AMBER"
+        if candidate == self._state:
+            self._recovery_count = 0
+        elif candidate == "RED":
+            self._state = "RED"
+            self._recovery_count = 0
+        else:
+            self._recovery_count += 1
+            required = (
+                self.recovery_observations
+                if self._state == "RED"
+                else max(1, self.recovery_observations - 1)
+            )
+            if self._recovery_count >= required:
+                self._state = candidate
+                self._recovery_count = 0
 
     def summary(self) -> dict[str, float | int | None]:
-        """Return rolling coverage and directional hit rates."""
+        """Return rolling calibration statistics and demotion state."""
         count = len(self._coverage)
+        interval, ic, ece = self._metrics()
         return {
             "observation_count": count,
             "rolling_coverage": (
@@ -130,6 +258,10 @@ class ForecasterHealthMonitor:
             "rolling_hit_rate": (
                 float(np.mean(self._hits)) if count else None
             ),
+            "coverage_wilson_95": list(interval) if interval is not None else None,
+            "spearman_ic": ic,
+            "reliability_ece": ece,
+            "state": self._state,
         }
 
 
@@ -169,8 +301,14 @@ def _coerce_paths(
 
     if not np.isfinite(path_values).all():
         raise ValueError("Forecast paths must contain only finite values")
+    if (path_values <= 0).any():
+        raise ValueError("Forecast OHLC prices must be positive")
     if (path_values[:, :, 2] > path_values[:, :, 1]).any():
         raise ValueError("Forecast candle lows cannot exceed highs")
+    if (path_values[:, :, 1] < path_values[:, :, [0, 3]].max(axis=2)).any():
+        raise ValueError("Forecast candle highs must cover open and close")
+    if (path_values[:, :, 2] > path_values[:, :, [0, 3]].min(axis=2)).any():
+        raise ValueError("Forecast candle lows must cover open and close")
     return path_values, index
 
 
@@ -181,6 +319,7 @@ def summarize_paths(
     stop_loss_pct: float = 0.02,
     profit_target_pct: float = 0.04,
     calibrator: ConformalCalibrator | None = None,
+    modeled_cost: float = 0.0,
 ) -> dict[str, Any]:
     """Summarize a distribution of OHLC paths into return and barrier metrics.
 
@@ -196,8 +335,10 @@ def summarize_paths(
         raise ValueError("last_close must be a finite positive number")
     if not np.isfinite(stop_loss_pct) or not 0 < stop_loss_pct < 1:
         raise ValueError("stop_loss_pct must be between 0 and 1")
-    if not np.isfinite(profit_target_pct) or profit_target_pct <= 0:
-        raise ValueError("profit_target_pct must be positive")
+    if not np.isfinite(profit_target_pct) or not 0 < profit_target_pct < 1:
+        raise ValueError("profit_target_pct must be between zero and one")
+    if not np.isfinite(modeled_cost) or modeled_cost < 0:
+        raise ValueError("modeled_cost must be finite and non-negative")
 
     path_values, timestamps = _coerce_paths(paths)
     n_paths, pred_len, _ = path_values.shape
@@ -273,6 +414,22 @@ def summarize_paths(
             }
         )
 
+    long_metrics = path_trade_metrics(
+        path_values,
+        entry_price=entry_price,
+        side="long",
+        stop_price=stop_price,
+        target_price=target_price,
+        round_trip_cost=modeled_cost,
+    )
+    short_metrics = path_trade_metrics(
+        path_values,
+        entry_price=entry_price,
+        side="short",
+        stop_price=entry_price * (1 + stop_loss_pct),
+        target_price=entry_price * (1 - profit_target_pct),
+        round_trip_cost=modeled_cost,
+    )
     return {
         "path_count": n_paths,
         "horizon_count": pred_len,
@@ -287,6 +444,12 @@ def summarize_paths(
             "profit_target_price": float(target_price),
             "same_bar_policy": "conservative_stop_first",
         },
+        "path_trade_metrics": {"long": long_metrics, "short": short_metrics},
+        "monte_carlo_standard_error": float(
+            np.std(terminal_returns, ddof=1) / math.sqrt(n_paths)
+            if n_paths > 1
+            else 0.0
+        ),
         "expected_terminal_price_range": {
             "mean_low": float(np.mean(lows[:, -1])),
             "mean_high": float(np.mean(highs[:, -1])),
@@ -310,6 +473,92 @@ def summarize_paths(
     }
 
 
+def _wilson_lower(successes: int, count: int, z: float = 1.959963984540054) -> float:
+    if count < 1 or not 0 <= successes <= count:
+        raise ValueError("Wilson counts must satisfy 0 <= successes <= count")
+    proportion = successes / count
+    denominator = 1 + z * z / count
+    center = (proportion + z * z / (2 * count)) / denominator
+    radius = z * math.sqrt(
+        proportion * (1 - proportion) / count + z * z / (4 * count * count)
+    ) / denominator
+    return max(0.0, center - radius)
+
+
+def path_trade_metrics(
+    paths: Sequence[pd.DataFrame] | np.ndarray,
+    *,
+    entry_price: float,
+    side: str,
+    stop_price: float,
+    target_price: float,
+    round_trip_cost: float = 0.0,
+) -> dict[str, float | int | str]:
+    """Compute first-passage trade probabilities and net EV in return units."""
+    if side not in {"long", "short"}:
+        raise ValueError("side must be 'long' or 'short'")
+    values, _ = _coerce_paths(paths)
+    if not np.isfinite([entry_price, stop_price, target_price, round_trip_cost]).all():
+        raise ValueError("trade prices and costs must be finite")
+    if entry_price <= 0 or stop_price <= 0 or target_price <= 0 or round_trip_cost < 0:
+        raise ValueError("trade prices must be positive and costs non-negative")
+    if side == "long" and not stop_price < entry_price < target_price:
+        raise ValueError("long barriers must satisfy stop < entry < target")
+    if side == "short" and not target_price < entry_price < stop_price:
+        raise ValueError("short barriers must satisfy target < entry < stop")
+
+    net_returns = np.empty(values.shape[0], dtype=float)
+    take_profit = stop_loss = horizon_exit = 0
+    for path_index, path in enumerate(values):
+        outcome_return: float | None = None
+        for candle in path:
+            high, low = float(candle[1]), float(candle[2])
+            stopped = low <= stop_price if side == "long" else high >= stop_price
+            targeted = high >= target_price if side == "long" else low <= target_price
+            if stopped:
+                outcome_return = (
+                    (stop_price / entry_price - 1)
+                    if side == "long"
+                    else (entry_price / stop_price - 1)
+                )
+                stop_loss += 1
+                break
+            if targeted:
+                outcome_return = (
+                    (target_price / entry_price - 1)
+                    if side == "long"
+                    else (entry_price / target_price - 1)
+                )
+                take_profit += 1
+                break
+        if outcome_return is None:
+            terminal_close = float(path[-1, 3])
+            outcome_return = (
+                terminal_close / entry_price - 1
+                if side == "long"
+                else entry_price / terminal_close - 1
+            )
+            horizon_exit += 1
+        net_returns[path_index] = outcome_return - round_trip_cost / entry_price
+
+    count = len(net_returns)
+    targets = take_profit / count
+    return {
+        "p_T": targets,
+        "p_S": stop_loss / count,
+        "p_H": horizon_exit / count,
+        "ev_net_fraction": float(np.mean(net_returns)),
+        "SE_mc": float(
+            np.std(net_returns, ddof=1) / math.sqrt(count) if count > 1 else 0.0
+        ),
+        "p_T_wilson_lower_95": _wilson_lower(take_profit, count),
+        "path_count": count,
+        "modeled_cost_price": float(round_trip_cost),
+        "modeled_cost_fraction": float(round_trip_cost / entry_price),
+        "unit": "fraction_of_entry_price",
+    }
+
+
 class KronosForecaster:
     """Run independent Kronos sampling passes and summarize OHLC forecast paths."""
 
@@ -319,7 +568,7 @@ class KronosForecaster:
         tokenizer: Any,
         device: str | torch.device,
         max_context: int,
-        n_paths: int = 30,
+        n_paths: int = 100,
         *,
         clip: float = 5.0,
         calibrator: ConformalCalibrator | None = None,
@@ -327,11 +576,16 @@ class KronosForecaster:
         seed: int = 42,
         model_identifier: str | None = None,
         tokenizer_identifier: str | None = None,
+        sample_chunk_size: int = 16,
+        expected_model_sha256: str | None = None,
+        expected_tokenizer_sha256: str | None = None,
     ) -> None:
         if max_context < 1:
             raise ValueError("max_context must be positive")
         if n_paths < 1:
             raise ValueError("n_paths must be positive")
+        if sample_chunk_size < 1 or sample_chunk_size > 32:
+            raise ValueError("sample_chunk_size must be between 1 and 32")
         if not np.isfinite(clip) or clip <= 0:
             raise ValueError("clip must be a finite positive value")
         self.model = model
@@ -339,12 +593,19 @@ class KronosForecaster:
         self.device = torch.device(device)
         self.max_context = int(max_context)
         self.n_paths = int(n_paths)
+        self.sample_chunk_size = int(sample_chunk_size)
         self.clip = float(clip)
         self.seed = seed
         self.model_identifier = model_identifier or type(model).__name__
         self.tokenizer_identifier = tokenizer_identifier or type(tokenizer).__name__
         self.calibrator = calibrator
         self.health_monitor = health_monitor or ForecasterHealthMonitor()
+        self.expected_model_sha256 = self._validate_sha256(
+            expected_model_sha256, "expected_model_sha256"
+        )
+        self.expected_tokenizer_sha256 = self._validate_sha256(
+            expected_tokenizer_sha256, "expected_tokenizer_sha256"
+        )
 
         seed_generators(self.seed)
         self.model.to(self.device)
@@ -353,6 +614,19 @@ class KronosForecaster:
             self.model.eval()
         if hasattr(self.tokenizer, "eval"):
             self.tokenizer.eval()
+        self.model_sha256 = self._fingerprint_component(self.model, "model")
+        self.tokenizer_sha256 = self._fingerprint_component(
+            self.tokenizer, "tokenizer"
+        )
+        for label, expected, actual in (
+            ("model", self.expected_model_sha256, self.model_sha256),
+            ("tokenizer", self.expected_tokenizer_sha256, self.tokenizer_sha256),
+        ):
+            if expected is not None and expected != actual:
+                raise ValueError(
+                    f"{label} checkpoint SHA-256 mismatch: expected {expected}, "
+                    f"loaded {actual}"
+                )
         self._model_fingerprint = self._fingerprint_model()
 
     def set_seed(self, seed: int) -> None:
@@ -372,35 +646,52 @@ class KronosForecaster:
 
     def _fingerprint_model(self) -> str:
         digest = hashlib.sha256()
-        for component_name, component in (
-            ("model", self.model),
-            ("tokenizer", self.tokenizer),
+        for component_name, fingerprint in (
+            ("model", self.model_sha256),
+            ("tokenizer", self.tokenizer_sha256),
         ):
-            if not hasattr(component, "state_dict"):
-                raise TypeError(
-                    f"{component_name} must expose state_dict() for weight fingerprinting"
-                )
-            state = component.state_dict()
-            if not state:
-                raise ValueError(
-                    f"{component_name} state_dict() is empty; cannot fingerprint weights"
-                )
             digest.update(component_name.encode("ascii"))
-            for name, value in sorted(state.items()):
-                if isinstance(value, torch.Tensor):
-                    tensor = (
-                        value.detach()
-                        .to(device="cpu")
-                        .contiguous()
-                        .clone(memory_format=torch.contiguous_format)
-                    )
-                    digest.update(name.encode("utf-8"))
-                    digest.update(str(tensor.dtype).encode("ascii"))
-                    digest.update(repr(tuple(tensor.shape)).encode("ascii"))
-                    digest.update(bytes(tensor.untyped_storage()))
-                else:
-                    digest.update(name.encode("utf-8"))
-                    digest.update(repr(value).encode("utf-8"))
+            digest.update(fingerprint.encode("ascii"))
+        return digest.hexdigest()
+
+    @staticmethod
+    def _validate_sha256(value: str | None, label: str) -> str | None:
+        if value is None:
+            return None
+        if (
+            not isinstance(value, str)
+            or len(value) != 64
+            or any(character not in "0123456789abcdefABCDEF" for character in value)
+        ):
+            raise ValueError(f"{label} must be a 64-character SHA-256 hex digest")
+        return value.lower()
+
+    @staticmethod
+    def _fingerprint_component(component: Any, label: str) -> str:
+        if not hasattr(component, "state_dict"):
+            raise TypeError(
+                f"{label} must expose state_dict() for weight fingerprinting"
+            )
+        state = component.state_dict()
+        if not state:
+            raise ValueError(
+                f"{label} state_dict() is empty; cannot fingerprint weights"
+            )
+        digest = hashlib.sha256()
+        for name, value in sorted(state.items()):
+            digest.update(name.encode("utf-8"))
+            if isinstance(value, torch.Tensor):
+                tensor = (
+                    value.detach()
+                    .to(device="cpu")
+                    .contiguous()
+                    .clone(memory_format=torch.contiguous_format)
+                )
+                digest.update(str(tensor.dtype).encode("ascii"))
+                digest.update(repr(tuple(tensor.shape)).encode("ascii"))
+                digest.update(bytes(tensor.untyped_storage()))
+            else:
+                digest.update(repr(value).encode("utf-8"))
         return digest.hexdigest()
 
     @staticmethod
@@ -547,7 +838,12 @@ class KronosForecaster:
         )
         sampled_paths: list[pd.DataFrame] = []
         with torch.inference_mode():
-            for path_index in range(self.n_paths):
+            path_offset = 0
+            while path_offset < self.n_paths:
+                sample_count = min(
+                    self.sample_chunk_size,
+                    self.n_paths - path_offset,
+                )
                 inference_options = {}
                 if encoded_context is not None:
                     inference_options["encoded_context"] = encoded_context
@@ -563,26 +859,51 @@ class KronosForecaster:
                     T=temperature,
                     top_k=top_k,
                     top_p=top_p,
-                    sample_count=1,
+                    sample_count=sample_count,
                     verbose=verbose,
+                    return_samples=True,
                     **inference_options,
                 )
-                sampled_values = self._prediction_horizon(sampled, pred_len)
-                denormalized = sampled_values * (x_std + 1e-5) + x_mean
-                if not np.isfinite(denormalized).all():
-                    raise ValueError("Kronos returned non-finite forecast values")
-                prices = denormalized[:, : len(PRICE_COLUMNS)].copy()
-                candle_highs = prices.max(axis=1)
-                candle_lows = prices.min(axis=1)
-                prices[:, 1] = candle_highs
-                prices[:, 2] = candle_lows
-                sampled_path_values[path_index] = prices
-                path = pd.DataFrame(
-                    prices,
-                    columns=PRICE_COLUMNS,
-                    index=forecast_index,
-                )
-                sampled_paths.append(path)
+                sampled_array = np.asarray(sampled)
+                if sampled_array.ndim == 4:
+                    if sampled_array.shape[:2] != (1, sample_count):
+                        raise ValueError(
+                            "Batched Kronos inference must return shape "
+                            "(1, sample_count, sequence, features)"
+                        )
+                    chunk_values = sampled_array[0]
+                elif sample_count == 1:
+                    if sampled_array.ndim == 2:
+                        chunk_values = sampled_array[None, :, :]
+                    elif sampled_array.ndim == 3 and sampled_array.shape[0] == 1:
+                        chunk_values = sampled_array
+                    else:
+                        raise ValueError(
+                            "Single-path Kronos inference returned an invalid shape"
+                        )
+                else:
+                    raise ValueError("Batched Kronos inference omitted the sample axis")
+                for local_index in range(sample_count):
+                    sampled_values = self._prediction_horizon(
+                        chunk_values[local_index],
+                        pred_len,
+                    )
+                    denormalized = sampled_values * (x_std + 1e-5) + x_mean
+                    if not np.isfinite(denormalized).all():
+                        raise ValueError("Kronos returned non-finite forecast values")
+                    prices = denormalized[:, : len(PRICE_COLUMNS)].copy()
+                    candle_highs = prices.max(axis=1)
+                    candle_lows = prices.min(axis=1)
+                    prices[:, 1] = candle_highs
+                    prices[:, 2] = candle_lows
+                    path_index = path_offset + local_index
+                    sampled_path_values[path_index] = prices
+                    sampled_paths.append(pd.DataFrame(
+                        prices,
+                        columns=PRICE_COLUMNS,
+                        index=forecast_index,
+                    ))
+                path_offset += sample_count
 
         summary = summarize_paths(
             sampled_path_values,
@@ -596,8 +917,17 @@ class KronosForecaster:
         return {
             "model_fingerprint": self.model_fingerprint,
             "model_version": self.model_version,
+            "model_sha256": self.model_sha256,
+            "tokenizer_sha256": self.tokenizer_sha256,
             "n_paths": self.n_paths,
             "pred_len": pred_len,
+            "sampling": {
+                "seed": self.seed,
+                "temperature": float(temperature),
+                "top_k": int(top_k),
+                "top_p": float(top_p),
+                "sample_chunk_size": self.sample_chunk_size,
+            },
             "entry_price": float(features["close"].iloc[-1]),
             "paths": sampled_paths,
             "summary": summary,
@@ -641,9 +971,16 @@ class KronosForecaster:
         if self.calibrator is not None:
             self.calibrator.update(median_returns, actual_returns)
         self.health_monitor.update(
-            covered=bool((actual_returns >= lower).all() and (actual_returns <= upper).all()),
+            covered=bool(lower[-1] <= actual_returns[-1] <= upper[-1]),
             hit=bool(np.sign(median_returns[-1]) == np.sign(actual_returns[-1])),
+            predicted_return=float(median_returns[-1]),
+            actual_return=float(actual_returns[-1]),
+            probability_up=float(forecast["summary"].get("probability_up", 0.5)),
         )
+        if self.calibrator is not None:
+            self.calibrator.set_adaptive_coverage(
+                str(self.health_monitor.summary()["state"])
+            )
 
 
 __all__ = [
@@ -651,5 +988,6 @@ __all__ = [
     "ForecasterHealthMonitor",
     "KronosForecaster",
     "seed_generators",
+    "path_trade_metrics",
     "summarize_paths",
 ]
