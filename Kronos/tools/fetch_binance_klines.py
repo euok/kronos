@@ -19,7 +19,23 @@ import pandas as pd
 SYMBOL = "XAUUSDT"
 DEFAULT_BASE_URL = "https://fapi.binance.com"
 FUNDING_INTERVAL_MS = 8 * 60 * 60 * 1000
+FUNDING_ALLOWED_INTERVALS_MS = (4 * 60 * 60 * 1000, FUNDING_INTERVAL_MS)
+FUNDING_QA_JITTER = pd.Timedelta(seconds=5)
 MAX_LIMIT = 1500
+INTERVAL_MILLISECONDS = {
+    "1m": 60_000,
+    "3m": 180_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "2h": 7_200_000,
+    "4h": 14_400_000,
+    "6h": 21_600_000,
+    "8h": 28_800_000,
+    "12h": 43_200_000,
+    "1d": 86_400_000,
+}
 
 
 def _utc_ms(value: int | float | str | datetime | pd.Timestamp) -> pd.Timestamp:
@@ -36,7 +52,13 @@ def _utc_ms(value: int | float | str | datetime | pd.Timestamp) -> pd.Timestamp:
     return timestamp.tz_convert("UTC")
 
 
-def normalize_klines(rows: Iterable[list[Any]]) -> tuple[pd.DataFrame, dict[str, Any]]:
+def normalize_klines(
+    rows: Iterable[list[Any]],
+    interval: str = "1m",
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    interval_ms = INTERVAL_MILLISECONDS.get(interval)
+    if interval_ms is None:
+        raise ValueError(f"Unsupported Binance kline interval: {interval}")
     records = []
     for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) < 11:
@@ -70,9 +92,15 @@ def normalize_klines(rows: Iterable[list[Any]]) -> tuple[pd.DataFrame, dict[str,
     if not deltas.empty and deltas.iloc[0].total_seconds() <= 0:
         raise ValueError("Kline timestamps must be strictly increasing")
 
-    qa = _qa_frame(frame, "timestamp", "kline")
+    qa = _qa_frame(
+        frame,
+        "timestamp",
+        "kline",
+        expected_interval=pd.Timedelta(milliseconds=interval_ms),
+    )
     qa["duplicate_count"] = duplicate_count
     qa["instrument"] = SYMBOL
+    qa["interval"] = interval
     qa["timestamp_convention"] = "bar_start"
     qa["timestamp_timezone"] = "UTC"
     qa["open_time_unit"] = "milliseconds"
@@ -112,21 +140,27 @@ def normalize_funding(rows: Iterable[dict[str, Any] | list[Any]]) -> tuple[pd.Da
     qa["instrument"] = SYMBOL
     qa["timestamp_convention"] = "funding_settlement"
     qa["timestamp_timezone"] = "UTC"
-    qa["schedule"] = "00:00, 08:00, 16:00 UTC"
+    qa["schedule"] = "4h or 8h UTC funding cadence"
 
     funding_deltas = frame["timestamp"].diff().dropna()
-    qa["gap_count"] = int(
-        sum(delta != pd.Timedelta(milliseconds=FUNDING_INTERVAL_MS) for delta in funding_deltas)
-    )
+    funding_gaps = [
+        (index, delta)
+        for index, delta in enumerate(funding_deltas, start=1)
+        if not any(
+            abs(delta - pd.Timedelta(milliseconds=interval_ms)) <= FUNDING_QA_JITTER
+            for interval_ms in FUNDING_ALLOWED_INTERVALS_MS
+        )
+    ]
+    qa["gap_count"] = len(funding_gaps)
     qa["gaps"] = [
         {
             "from": frame["timestamp"].iloc[index - 1].isoformat(),
             "to": frame["timestamp"].iloc[index].isoformat(),
             "observed_seconds": float(delta.total_seconds()),
         }
-        for index, delta in enumerate(funding_deltas, start=1)
-        if delta != pd.Timedelta(milliseconds=FUNDING_INTERVAL_MS)
+        for index, delta in funding_gaps
     ][:100]
+    qa["funding_cadence_tolerance_seconds"] = FUNDING_QA_JITTER.total_seconds()
     rates = frame["funding_rate"].to_numpy(dtype=float)
     if rates.size:
         median = float(np.median(rates))
@@ -142,23 +176,33 @@ def normalize_funding(rows: Iterable[dict[str, Any] | list[Any]]) -> tuple[pd.Da
     return frame, qa
 
 
-def _qa_frame(frame: pd.DataFrame, timestamp_column: str, kind: str) -> dict[str, Any]:
+def _qa_frame(
+    frame: pd.DataFrame,
+    timestamp_column: str,
+    kind: str,
+    *,
+    expected_interval: pd.Timedelta | None = None,
+) -> dict[str, Any]:
     timestamps = frame[timestamp_column]
     if timestamps.duplicated().any():
         raise ValueError(f"{kind} timestamps must be unique after deduplication")
     if not timestamps.is_monotonic_increasing:
         raise ValueError(f"{kind} timestamps must be monotonic")
     deltas = timestamps.diff().dropna()
-    gap_count = int(sum(delta > pd.Timedelta(minutes=6) for delta in deltas)) if kind == "kline" else 0
     gaps = []
     if kind == "kline":
+        if expected_interval is None:
+            raise ValueError("Kline QA requires an expected bar interval")
         for index, delta in enumerate(deltas, start=1):
-            if delta > pd.Timedelta(minutes=6):
-                gaps.append({
-                    "from": frame[timestamp_column].iloc[index - 1].isoformat(),
-                    "to": frame[timestamp_column].iloc[index].isoformat(),
-                    "observed_seconds": float(delta.total_seconds()),
-                })
+            if delta > expected_interval:
+                gaps.append(
+                    {
+                        "from": frame[timestamp_column].iloc[index - 1].isoformat(),
+                        "to": frame[timestamp_column].iloc[index].isoformat(),
+                        "observed_seconds": float(delta.total_seconds()),
+                    }
+                )
+    gap_count = len(gaps)
     values = frame["close"].to_numpy(dtype=float) if kind == "kline" else frame["funding_rate"].to_numpy(dtype=float)
     if kind == "kline":
         log_returns = np.diff(np.log(values))
@@ -241,20 +285,7 @@ def fetch_klines_chunked(
             if open_time >= cursor:
                 rows.append(row)
         last_open = int(payload[-1][0])
-        interval_ms = {
-            "1m": 60_000,
-            "3m": 180_000,
-            "5m": 300_000,
-            "15m": 900_000,
-            "30m": 1_800_000,
-            "1h": 3_600_000,
-            "2h": 7_200_000,
-            "4h": 14_400_000,
-            "6h": 21_600_000,
-            "8h": 28_800_000,
-            "12h": 43_200_000,
-            "1d": 86_400_000,
-        }.get(interval)
+        interval_ms = INTERVAL_MILLISECONDS.get(interval)
         if interval_ms is None:
             raise ValueError(f"Unsupported Binance kline interval: {interval}")
         next_cursor = last_open + interval_ms
@@ -439,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url,
         )
         source = f"binance_futures_api:{args.base_url}"
-    kline_frame, kline_qa = normalize_klines(kline_rows)
+    kline_frame, kline_qa = normalize_klines(kline_rows, interval=args.interval)
     funding_frame, funding_qa = normalize_funding(funding_rows)
     manifests = write_datasets(
         kline_frame,

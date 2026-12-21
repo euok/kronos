@@ -62,6 +62,46 @@ def test_binance_kline_and_funding_normalization_qa_and_manifest(tmp_path):
     ).hexdigest()
 
 
+def test_daily_klines_use_the_requested_interval_for_gap_detection():
+    day_ms = 24 * 60 * 60 * 1000
+    rows = [
+        [start, "2000", "2001", "1999", "2000.5", "10", "600", "20", "2", "5", "10"]
+        for start in (1767225600000, 1767225600000 + day_ms, 1767225600000 + 2 * day_ms)
+    ]
+
+    _, qa = normalize_klines(rows, interval="1d")
+
+    assert qa["gap_count"] == 0
+    assert qa["gaps"] == []
+
+
+@pytest.mark.parametrize("cadence_ms", [4 * 60 * 60 * 1000, 8 * 60 * 60 * 1000])
+def test_funding_qa_accepts_four_and_eight_hour_cadence_with_jitter(cadence_ms):
+    start = 1767225600000
+    rows = [
+        {"fundingTime": start + index * (cadence_ms + 13), "fundingRate": "0.0001"}
+        for index in range(3)
+    ]
+
+    _, qa = normalize_funding(rows)
+
+    assert qa["gap_count"] == 0
+    assert qa["gaps"] == []
+
+
+def test_funding_qa_reports_cadence_outside_jitter_tolerance():
+    start = 1767225600000
+    rows = [
+        {"fundingTime": start, "fundingRate": "0.0001"},
+        {"fundingTime": start + 4 * 60 * 60 * 1000 + 5001, "fundingRate": "0.0001"},
+    ]
+
+    _, qa = normalize_funding(rows)
+
+    assert qa["gap_count"] == 1
+    assert qa["gaps"][0]["observed_seconds"] == pytest.approx(14405.001)
+
+
 def test_binance_fixture_cli_runs_with_no_network(tmp_path):
     from tools.fetch_binance_klines import main
 
