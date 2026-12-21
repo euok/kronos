@@ -66,6 +66,7 @@ webui/prediction_results/
 
 # Environment
 .env
+*.env.local
 .venv
 env/
 venv/
