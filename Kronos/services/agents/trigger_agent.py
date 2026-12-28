@@ -146,7 +146,11 @@ def quantize_trade_proposal(
         if proposal.side == "long"
         else entry_reference - target
     )
-    if risk <= 0 or reward <= 0:
+    if proposal.side == "long":
+        valid_bounds = stop < entry_zone[0] and target > entry_zone[1]
+    else:
+        valid_bounds = stop > entry_zone[1] and target < entry_zone[0]
+    if risk <= 0 or reward <= 0 or not valid_bounds:
         raise ValueError("tick_quantization_invalidates_trade_geometry")
     risk_reward = reward / risk
     if risk_reward < minimum_risk_reward:
@@ -210,7 +214,7 @@ def calibrate_horizon_risk_unit(
     tick = float(instrument_spec.tick_size)
     risk_unit = min(max(horizon_risk, tick), structural_risk)
     exit_side = "sell" if side == "long" else "buy"
-    structure_rounding_side = "buy" if side == "long" else "sell"
+    structure_rounding_side = "sell" if side == "long" else "buy"
     raw_stop = (
         entry_price - risk_unit
         if side == "long"
@@ -497,9 +501,6 @@ def find_market_structure_setup(
         if side == "long"
         else invalidation - entry_reference
     )
-    if risk <= 0:
-        invalidation = entry_zone[0] if side == "long" else entry_zone[1]
-        risk = abs(entry_reference - invalidation)
     if risk <= 0:
         return None
 
