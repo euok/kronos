@@ -195,12 +195,23 @@ def test_risk_gate_rejects_prices_that_do_not_conform_to_tick():
     assert result.rejection_reasons == ("price_not_on_tick",)
 
 
-def test_replay_startup_audit_records_limits_digest(tmp_path):
+def test_xauusdt_registry_is_t0_and_replay_startup_accepts_symbol(tmp_path):
     class Forecaster:
         def forecast(self, **kwargs):
             return {"status": "test"}
 
     risk_gate = RiskGate(SECRET, minimum_history=2)
+    instrument = risk_gate.get_instrument_spec("XAUUSDT")
+    assert instrument is not None
+    assert instrument.settlement_mode == "T+0"
+    assert instrument.asset_class == "METALS"
+    assert instrument.tick_size == Decimal("0.01")
+    assert instrument.lot_step == Decimal("0.01")
+    assert instrument.min_lot == Decimal("0.01")
+    assert instrument.max_lot == Decimal("50.00")
+    assert instrument.contract_multiplier == Decimal("100.0")
+    assert instrument.max_notional_usd == Decimal("250000.0")
+
     oms = OrderManagementSystem(
         risk_gate,
         MockBroker(),
@@ -242,7 +253,7 @@ def test_replay_startup_audit_records_limits_digest(tmp_path):
         trigger_evaluator=no_trade,
     )
     try:
-        runner.run(bars, symbol="BTC/USDT", seed=77)
+        runner.run(bars, symbol="XAUUSDT", seed=77)
         startup = next(
             event
             for event in audit.events
