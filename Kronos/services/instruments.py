@@ -89,6 +89,17 @@ DEFAULT_INSTRUMENTS: Mapping[str, InstrumentSpec] = MappingProxyType(
                 max_notional_usd=Decimal("250000.0"),
             ),
             InstrumentSpec(
+                symbol="XAUUSDT",
+                asset_class="METALS",
+                tick_size=Decimal("0.01"),
+                lot_step=Decimal("0.01"),
+                min_lot=Decimal("0.01"),
+                max_lot=Decimal("50.00"),
+                contract_multiplier=Decimal("100.0"),
+                settlement_mode="T+0",
+                max_notional_usd=Decimal("250000.0"),
+            ),
+            InstrumentSpec(
                 symbol="EUR/USD",
                 asset_class="FX",
                 tick_size=Decimal("0.00001"),
