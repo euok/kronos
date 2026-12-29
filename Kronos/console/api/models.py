@@ -56,7 +56,7 @@ class ReplayJobRequest(APIModel):
     bar_timestamp_convention: Literal["start","end"] = "start"
     profile: str = Field(default="config/profiles/xauusd_1d_v1.yaml", max_length=240)
     overrides: list[str] = Field(default_factory=list, max_length=50)
-    n_paths: int = Field(default=30, ge=1, le=10_000)
+    n_paths: int = Field(default=100, ge=1, le=10_000)
     device: str = Field(default="cpu", min_length=1, max_length=64)
     seed: int = Field(default=42, ge=0, le=2**32 - 1)
     spread_bps: float = Field(default=1.0, ge=0, le=10_000)
@@ -72,6 +72,8 @@ class ReplayJobRequest(APIModel):
 
     @model_validator(mode="after")
     def validate_replay_window(self) -> "ReplayJobRequest":
+        if self.forecaster_mode == "kronos" and self.n_paths < 100:
+            raise ValueError("n_paths must be at least 100 for Kronos inference")
         if self.lookback < self.risk_window:
             raise ValueError("lookback must be at least risk_window")
         if self.bars is not None and self.bars < self.lookback + self.pred_len:
@@ -173,6 +175,11 @@ class ForecastArtifact(APIModel):
     bands: list[ForecastBand] = Field(default_factory=list)
     calibration_observation_count: int | None = None
     uncertainty: dict[str, Any] = Field(default_factory=dict)
+    barrier_probabilities: dict[str, Any] | None = None
+    path_trade_metrics: dict[str, Any] | None = None
+    monte_carlo_standard_error: float | None = None
+    sampling: dict[str, Any] | None = None
+    health: dict[str, Any] | None = None
 
 
 class MacroTrace(APIModel):
@@ -204,6 +211,17 @@ class TriggerTrace(APIModel):
     permutation_entropy: float
     efficiency_ratio: float
     regime_label: str
+    p_T: float | None = None
+    p_S: float | None = None
+    p_H: float | None = None
+    ev_net_fraction: float | None = None
+    ev_unit: str | None = None
+    se_mc: float | None = None
+    p_T_wilson_lower_95: float | None = None
+    volatility_multiplier: float | None = None
+    calibration_state: Literal["GREEN", "AMBER", "RED"] | None = None
+    calibration_multiplier: float | None = None
+    effective_sizing_multiplier: float | None = None
 
 
 class RiskGateTrace(APIModel):
@@ -261,6 +279,7 @@ class ExitTrace(APIModel):
 
 class DecisionTrace(APIModel):
     decision_id: str
+    forecast_seed: int | None = None
     symbol: str
     timestamp: datetime
     bar_index: int

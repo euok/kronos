@@ -14,3 +14,6 @@ httpx>=0.27,<1.0
 uvicorn>=0.27,<1.0
 pytest>=8.0,<10.0
 hypothesis>=6.100,<7.0
+pyarrow>=14.0,<20.0
+scipy>=1.10,<2.0
+python-dotenv>=1.0,<2.0
